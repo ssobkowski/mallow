@@ -1793,9 +1793,10 @@ fn resolve_exit(exit: &mut BlockExit, aliases: &IndexMap<ValueId, ValueId>) {
 
 /// Returns the first target after a chain of empty unconditional blocks.
 ///
-/// A cyclic chain is left unchanged so threading cannot choose an arbitrary
-/// block from the cycle.
-fn threaded_target(blocks: &[RawBlock], target: usize) -> usize {
+/// The chain stops before it reaches `end` or any later block. A cyclic chain
+/// is left unchanged so threading cannot choose an arbitrary block from the
+/// cycle.
+fn bounded_threaded_target(blocks: &[RawBlock], target: usize, end: usize) -> usize {
     let mut current = target;
     let mut visited = IndexSet::default();
 
@@ -1806,7 +1807,11 @@ fn threaded_target(blocks: &[RawBlock], target: usize) -> usize {
         }
 
         current = match block.exit {
-            RawBlockExit::Jump(next) | RawBlockExit::Fallthrough(next) if next != current => next,
+            RawBlockExit::Jump(next) | RawBlockExit::Fallthrough(next)
+                if next != current && next < end =>
+            {
+                next
+            }
             _ => return current,
         };
     }
@@ -1815,7 +1820,7 @@ fn threaded_target(blocks: &[RawBlock], target: usize) -> usize {
 }
 
 /// Rewrites actual CFG successors through precomputed empty-block targets.
-fn thread_raw_exit(exit: &mut RawBlockExit, targets: &[usize]) {
+fn thread_raw_exit(blocks: &[RawBlock], exit: &mut RawBlockExit, targets: &[usize]) {
     let thread = |target: &mut usize| *target = targets[*target];
 
     match exit {
@@ -1824,29 +1829,46 @@ fn thread_raw_exit(exit: &mut RawBlockExit, targets: &[usize]) {
             then_block,
             else_block,
             ..
-        }
-        | RawBlockExit::FornPrep {
-            body_block: then_block,
-            exit_block: else_block,
-            ..
-        }
-        | RawBlockExit::FornLoop {
-            body_block: then_block,
-            exit_block: else_block,
-        }
-        | RawBlockExit::ForgPrep {
-            body_block: then_block,
-            exit_block: else_block,
-            ..
-        }
-        | RawBlockExit::ForgLoop {
-            body_block: then_block,
-            exit_block: else_block,
-            ..
         } => {
             thread(then_block);
             thread(else_block);
         }
+        RawBlockExit::FornPrep {
+            body_block,
+            exit_block,
+            ..
+        }
+        | RawBlockExit::FornLoop {
+            body_block,
+            exit_block,
+            ..
+        }
+        | RawBlockExit::ForgPrep {
+            body_block,
+            exit_block,
+            ..
+        }
+        | RawBlockExit::ForgLoop {
+            body_block,
+            exit_block,
+            ..
+        } => {
+            // The body is not `thread`ed like regular jumps, as it could lead to
+            // body blocks 'disappearing' therefore misstructuring.
+            //
+            // The simplest case is
+            // ```luau
+            // for i, v in t do
+            //     break
+            // end
+            // ```
+            //
+            // The body looks like it could be threaded, as it only jumps to the exit.
+            // Instead, body blocks are _still_ threaded, but bounded by the exit.
+            *body_block = bounded_threaded_target(blocks, *body_block, *exit_block);
+            thread(exit_block);
+        }
+
         RawBlockExit::Return { .. } => {}
     }
 }
@@ -1854,11 +1876,19 @@ fn thread_raw_exit(exit: &mut RawBlockExit, targets: &[usize]) {
 /// Threads every raw CFG edge through empty unconditional blocks.
 fn thread_raw_jumps(blocks: &mut [RawBlock]) {
     let targets: Vec<_> = (0..blocks.len())
-        .map(|target| threaded_target(blocks, target))
+        .map(|target| bounded_threaded_target(blocks, target, blocks.len()))
         .collect();
 
-    for block in blocks {
-        thread_raw_exit(&mut block.exit, &targets);
+    let exits: Vec<_> = blocks
+        .iter()
+        .map(|block| {
+            let mut exit = block.exit.clone();
+            thread_raw_exit(blocks, &mut exit, &targets);
+            exit
+        })
+        .collect();
+    for (block, exit) in blocks.iter_mut().zip(exits) {
+        block.exit = exit;
     }
 }
 
@@ -1904,6 +1934,9 @@ fn raw_exit_references_mut(exit: &mut RawBlockExit) -> SmallVec<[&mut usize; 2]>
 
 /// Merges each block into its predecessor when it has no other way in and
 /// directly follows that predecessor in bytecode order.
+///
+/// The latch of a `for` loop stays its own block, which holds only the loop
+/// instruction.
 fn merge_raw_chains(blocks: &mut Vec<RawBlock<'_>>) {
     // luau-compile producing V5 bytecode will generate a jump when it inlines
     // a function, even though the two blocks could have been one block.
@@ -1929,6 +1962,10 @@ fn merge_raw_chains(blocks: &mut Vec<RawBlock<'_>>) {
             && target == read
             && previous.exit_writes.is_empty()
             && references[read] == 1
+            && !matches!(
+                block.exit,
+                RawBlockExit::FornLoop { .. } | RawBlockExit::ForgLoop { .. }
+            )
         {
             previous.instrs.to_mut().extend_from_slice(&block.instrs);
             // `block` is dead after this and gets truncated away, so swapping

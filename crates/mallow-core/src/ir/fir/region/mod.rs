@@ -10,10 +10,11 @@
 //!
 //! 1. The CFG is viewed as a single-exit graph by tying every returning
 //!    block to one virtual exit, which makes post-dominators well defined.
-//! 2. Natural loops are discovered from dominator backedges and merged per
-//!    header into [`Loops`]. Each loop is then classified once. This fixes
-//!    its kind, lexical body, exits and tails before structuring starts.
-//!    See [`loops`] for how each kind is recognized.
+//! 2. Every `for` loop is discovered from its prep block. Every other loop is
+//!    discovered from dominator backedges and merged per header. All of them
+//!    go into [`Loops`]. Each loop is then classified once. This gives them their
+//!    kind, lexical body, exits and tails before structuring starts. See
+//!    [`loops`] for how each kind is recognized.
 //! 3. The graph is walked recursively, one [scope](#scopes) at a time. At each block
 //!    the structurer first tries to recognize a loop headed there, then a
 //!    conditional, and otherwise emits the block and follows its single
@@ -47,8 +48,8 @@
 //! |-------------|--------------------|---------------------|-----------------------|
 //! | Pre-test    | While              | header              | body end, `continue`  |
 //! | Post-test   | Repeat Until       | latch               | one                   |
-//! | Post-test   | Numeric For        | latch (loop instr)  | one                   |
-//! | Post-test   | Generic For        | latch (loop instr)  | one                   |
+//! | Post-test   | Numeric For        | latch (loop instr)  | at most one           |
+//! | Post-test   | Generic For        | latch (loop instr)  | at most one           |
 //!
 //! **Pre-test loops.** In a normal while loop, the header block is a "guard" that
 //! conditionally jumps to the body, or the exit. An infinite loop (`while true`) is a
@@ -77,7 +78,10 @@
 //!
 //! A `for` loop is post-test in the shape of its graph, because its latch tests the
 //! condition and every `continue` jumps there. Its body can still run zero times, because
-//! the prep block tests the condition once before the first iteration.
+//! the prep block tests the condition once before the first iteration (case for numeric for,
+//! generic for has to call the iterator at least once to know the state, _afaik_.) A body that
+//! always breaks or returns never reaches the latch, so the loop has no backedge at all.
+//! The prep block is what makes it a loop.
 //!
 //! Both pre and post-test loops can be emitted as infinite loops with an explicit break
 //! as a fallback:
@@ -221,14 +225,16 @@
 //! ## Loops
 //!
 //! - **Header**: the target of every backedge of the loop
-//! - **Latch**: the source of a backedge. Every loop has at least
-//!   one latch. A post-test loop has exactly one.
+//! - **Latch**: the source of a backedge. A `repeat` loop has exactly one
+//!   latch, and a `while` loop has at least one. A `for` loop has one, or none
+//!   when its body always breaks or returns.
 //! - **Guard**: the [decision](#conditions) at the header of a pre-test
 //!   loop. It enters the body or leaves the loop.
 //! - **Prep block**: the block just before a `for` loop that sets up variables
 //!   for the loop itself.
 //! - **Continue point**: the block that a `continue` jumps to. For pre-test loops
-//!   it is the header and for post-test loops it is the latch.
+//!   it is the header and for post-test loops it is the latch. A `for` loop
+//!   with no latch has none.
 //! - **Implicit continue**: the jump at the end of the body.
 //! - **Natural body**: a set of blocks reachable by walking from each latch
 //!   up to the header.
@@ -470,7 +476,7 @@ impl Scope<'_> {
             // jump back is implicit. A `for` latch with statements is both
             // the continue point and a tail, and the branch still owns it as
             // loop payload (see `is_follow_candidate`).
-            branch_exits.insert(lp.continue_point());
+            branch_exits.extend(lp.continue_point());
             branch_exits.extend(lp.lexical_exits.iter());
         }
 
@@ -487,9 +493,9 @@ impl Scope<'_> {
             && !self.exits.contains(block)
             && !self.follows.contains(block)
             && self.until_latch() != Some(block)
-            && self
-                .current_loop
-                .is_none_or(|lp| lp.continue_point() != block && !lp.break_paths.contains(block))
+            && self.current_loop.is_none_or(|lp| {
+                lp.continue_point() != Some(block) && !lp.break_paths.contains(block)
+            })
     }
 
     /// Returns whether `node` can be the follow of a conditional in this scope.
@@ -835,16 +841,16 @@ impl<'f, 'd> Structurer<'f, 'd> {
     /// Returns the loop headed at `header` if `scope` contains its whole
     /// natural body.
     ///
-    /// The loop the scope is part of is never returned. For some loop kinds
-    /// its body starts at the header, which must not start the same loop again.
+    /// For some loop kinds the body starts at the header. Reaching the header
+    /// from inside such a body starts the next inner loop of that header, and
+    /// never the same loop again.
     fn recognize_loop(&self, header: usize, scope: &Scope) -> Option<&Loop> {
-        if scope
+        let nest = self.loops.at(header);
+        let inner = scope
             .current_loop
-            .is_some_and(|current| current.header() == header)
-        {
-            return None;
-        }
-        let lp = self.loops.get(header)?;
+            .and_then(|current| nest.iter().position(|lp| std::ptr::eq(lp, current)))
+            .map_or(0, |index| index + 1); // start from the outermost loop if none found
+        let lp = nest.get(inner)?;
         lp.natural.body.is_subset(&scope.blocks).then_some(lp)
     }
 
@@ -857,7 +863,7 @@ impl<'f, 'd> Structurer<'f, 'd> {
         let reducer = Reducer {
             graph: &self.graph,
             folding: self.folding,
-            can_merge: |block| scope.can_merge(block) && self.loops.get(block).is_none(),
+            can_merge: |block| scope.can_merge(block) && !self.loops.is_header(block),
         };
         let decision = reducer.build(head)?;
         let follow = self.find_follow(&decision, scope);

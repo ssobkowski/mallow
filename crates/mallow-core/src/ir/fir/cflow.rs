@@ -8,11 +8,20 @@ use crate::il::{DecodedInstr, Instr, Proto, reg_add, reg_range};
 use crate::operator::BinOp;
 
 /// Returns the list of instruction indices which are block entries.
+///
+/// The loop instruction of a `for` loop always starts its own block. That
+/// block is the latch, and it holds no statements of the loop body.
 fn find_block_entries(instrs: &[DecodedInstr]) -> Result<Vec<usize>> {
     let mut entries = BTreeSet::new();
     entries.insert(0);
 
     for (idx, decoded) in instrs.iter().enumerate() {
+        if matches!(
+            decoded.instr,
+            Instr::FornLoop { .. } | Instr::ForgLoop { .. }
+        ) {
+            entries.insert(idx);
+        }
         if decoded.instr.branch_offset().is_some() {
             entries.insert(branch_target_idx(instrs, idx)?);
         }
@@ -317,6 +326,7 @@ pub fn build_raw_from_proto<'p>(proto: &'p Proto) -> Result<Vec<RawBlock<'p>>> {
             }
             Instr::FornPrep { base, .. } => {
                 let target = branch_target_idx(&proto.instrs, exit_instr_idx)?;
+                exit_writes = smallvec![reg_add(base, 2)];
                 RawBlockExit::FornPrep {
                     base,
                     body_block: block_idx + 1,

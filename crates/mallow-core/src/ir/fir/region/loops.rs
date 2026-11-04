@@ -1,14 +1,26 @@
 //! Loop discovery and classification.
 //!
-//! [`Loops::analyze`] finds every natural loop of the region graph and
-//! classifies it once, before structuring starts.
+//! [`Loops::analyze`] finds every loop of the region graph and classifies it
+//! once, before structuring starts.
 //!
 //! # Discovery
 //!
-//! Every backedge adds its latch and the blocks of its cycle to the
-//! [`NaturalLoop`] of its header. Two backedges to the same header give one
-//! loop, so directly nested `repeat` loops that share a header become a
+//! A `for` loop comes from its prep block, which ends in a
+//! [`BlockExit::NumericFor`] (`FORNPREP`) or [`BlockExit::GenericFor`]
+//! (`FORGPREP`). Its header is the first block of the body. Its latch is the
+//! block that ends in the matching [`BlockExit::NumericForLoop`] (`FORNLOOP`)
+//! or [`BlockExit::GenericForLoop`] (`FORGLOOP`). A body that always breaks or
+//! returns never reaches that block, so such a loop has no latch at all. The
+//! prep block alone proves that the loop exists. See [`for_loops`].
+//!
+//! Every other backedge adds its latch and the blocks of its cycle to the
+//! [`NaturalLoop`] of its header. Two such backedges to the same header give
+//! one loop, so directly nested `repeat` loops that share a header become a
 //! single loop. See [`natural_loops`].
+//!
+//! A `for` body can start with a `repeat` or `while` loop. Both loops then
+//! share a header, and the `for` loop is the outer one. [`Loops::at`] returns
+//! the loops of one header from the outermost to the innermost.
 //!
 //! Discovery expects a reducible graph, where any two natural loops are
 //! either nested or disjoint. Luau source always compiles to such a graph,
@@ -16,24 +28,18 @@
 //!
 //! # Classification
 //!
-//! A loop can fit more than one [`LoopKind`], so the checks run in a fixed
-//! order and the first match wins:
+//! The prep block fixes the kind of a `for` loop. Any other loop can fit more
+//! than one [`LoopKind`], so the checks run in a fixed order and the first
+//! match wins:
 //!
-//! 1. **Numeric `for`**: the single latch ends in a
-//!    [`BlockExit::NumericForLoop`] (`FORNLOOP`) back to the header, and a
-//!    predecessor of the header is the matching prep block with a
-//!    [`BlockExit::NumericFor`] (`FORNPREP`).
-//! 2. **Generic `for`**: the same evidence with
-//!    [`BlockExit::GenericForLoop`] (`FORGLOOP`) and
-//!    [`BlockExit::GenericFor`] (`FORGPREP`).
-//! 3. **`repeat`**: the single latch branches back to the header on one side
+//! 1. **`repeat`**: the single latch branches back to the header on one side
 //!    and leaves the loop on the other, and
 //!    [`Classifier::can_represent_as_repeat_until`] accepts the loop. The
 //!    latch's test becomes the `until` condition.
-//! 4. **`while`**: the header is condition-only, and its [`Decision`] enters
+//! 2. **`while`**: the header is condition-only, and its [`Decision`] enters
 //!    the body on one side and leaves the loop on the other. That decision is
 //!    the guard. See [`Classifier::guard`].
-//! 5. **Infinite**: every loop that fits none of the kinds above.
+//! 3. **Infinite**: every loop that fits none of the kinds above.
 //!
 //! The kind fixes the rest of the loop:
 //!
@@ -48,8 +54,8 @@ use super::decision::{Decision, Reducer};
 use super::{Predicate, RegionGraph, single_target};
 use crate::collections::{IndexMap, IndexSet};
 use crate::ir::fir::folding::Folding;
-use crate::ir::fir::{Block, BlockExit, Instr, ValueId};
-use crate::ir::graph::{DominatorTree, GraphView};
+use crate::ir::fir::{BlockExit, ValueId};
+use crate::ir::graph::{DominatorTree, GraphView, SeseGraphView};
 use crate::logging::{Diagnostics, LogLevel, LogTarget};
 
 /// The cycle of a loop, found from the graph alone.
@@ -67,6 +73,26 @@ pub(super) struct NaturalLoop {
 }
 
 impl NaturalLoop {
+    /// Builds a natural loop from its body and finds its exits.
+    fn new(
+        graph: &RegionGraph,
+        header: usize,
+        latches: IndexSet<usize>,
+        body: IndexSet<usize>,
+    ) -> Self {
+        let exits = body
+            .iter()
+            .flat_map(|block| graph.successors(block))
+            .filter(|target| !body.contains(*target))
+            .collect();
+        Self {
+            header,
+            latches,
+            body,
+            exits,
+        }
+    }
+
     /// Returns the latch if the loop has exactly one.
     fn single_latch(&self) -> Option<usize> {
         single_target(&self.latches)
@@ -114,15 +140,14 @@ impl Loop {
     /// Returns the block that a `continue` jumps to.
     ///
     /// This is the header of a pre-test loop and the latch of a post-test loop.
-    pub(super) fn continue_point(&self) -> usize {
+    /// A `for` loop whose body never reaches its latch has none, because
+    /// every `continue` would reach the latch.
+    pub(super) fn continue_point(&self) -> Option<usize> {
         match self.kind {
-            LoopKind::While { .. } | LoopKind::Infinite => self.header(),
+            LoopKind::While { .. } | LoopKind::Infinite => Some(self.header()),
             LoopKind::RepeatUntil { .. }
             | LoopKind::NumericFor { .. }
-            | LoopKind::GenericFor { .. } => self
-                .natural
-                .single_latch()
-                .expect("post-test loops have a single latch"),
+            | LoopKind::GenericFor { .. } => self.natural.single_latch(),
         }
     }
 
@@ -132,7 +157,7 @@ impl Loop {
     /// statements. A continue point that is also a tail is reached by falling
     /// through, because its statements still have to run.
     pub(super) fn is_continue(&self, target: usize) -> bool {
-        target == self.continue_point() && !self.tails.contains(target)
+        self.continue_point() == Some(target) && !self.tails.contains(target)
     }
 
     /// Returns the latch whose test is the `until` condition, for `repeat` loops.
@@ -161,22 +186,29 @@ pub(super) enum LoopKind {
         start: ValueId,
         end: ValueId,
         step: ValueId,
-        /// Exit target of the prep block. It can differ from the latch's when
-        /// Luau duplicates a return-only exit block (see `Classifier::loop_kind`).
+        /// Exit target of the prep block, which is the lexical exit.
+        ///
+        /// On O1 and O2 Luau can duplicate a return-only exit block, so the
+        /// latch may leave to a copy of it. The copy is then a break path that
+        /// no statement reaches. Dedicated test case: controlflow37.luau
         exit: usize,
     },
     /// `for variables in values do`
     GenericFor {
         variables: Vec<ValueId>,
         values: [ValueId; 3],
+        /// Exit target of the prep block, which is the lexical exit.
+        exit: usize,
     },
     /// `while true do`
     Infinite,
 }
 
-/// Every loop of a graph.
+/// Every loop of a graph, keyed by header.
+///
+/// The loops of one header are ordered from the outermost to the innermost.
 #[derive(Debug)]
-pub(super) struct Loops(IndexMap<usize, Loop>);
+pub(super) struct Loops(IndexMap<usize, Vec<Loop>>);
 
 impl Loops {
     /// Finds and classifies every loop of the graph.
@@ -187,76 +219,177 @@ impl Loops {
         diagnostics: &Diagnostics,
     ) -> Self {
         let idoms = graph.build_idoms();
-        let naturals = natural_loops(graph, &idoms);
+        let reachable: IndexSet<_> = graph.reverse_post_order().collect();
+
+        let naturals = natural_loops(graph, &idoms, &reachable);
+        let fors = for_loops(graph, &reachable, &naturals);
+
         let classifier = Classifier {
             graph,
             ipdoms,
             folding,
             diagnostics,
-            headers: naturals.keys().copied().collect(),
+            headers: fors
+                .iter()
+                .map(|(natural, _)| natural.header)
+                .chain(naturals.keys().copied())
+                .collect(),
         };
-        let loops = naturals
-            .into_iter()
-            .map(|(header, natural)| (header, classifier.classify(natural)))
-            .collect();
+
+        // A `for` loop is always the outer one of the loops at its header,
+        // so it goes in first.
+        let mut loops: IndexMap<_, Vec<_>> = IndexMap::default();
+        for (natural, kind) in fors {
+            loops
+                .entry(natural.header)
+                .or_default()
+                .push(classifier.classify(natural, kind));
+        }
+        for (header, natural) in naturals {
+            let kind = classifier.loop_kind(&natural);
+            loops
+                .entry(header)
+                .or_default()
+                .push(classifier.classify(natural, kind));
+        }
+
+        debug_assert!(
+            loops
+                .values()
+                .flatten()
+                .all(|a| loops.values().flatten().all(|b| {
+                    let (a, b) = (&a.natural.body, &b.natural.body);
+                    a.is_disjoint(b) || a.is_subset(b) || b.is_subset(a)
+                })),
+            "loops must be nested or disjoint. is the CFG reducible?"
+        );
+
         Self(loops)
     }
 
-    /// Returns the loop headed at `header`, if there is one.
-    pub(super) fn get(&self, header: usize) -> Option<&Loop> {
-        self.0.get(header)
+    /// Returns the loops headed at `header`, from the outermost to the innermost.
+    pub(super) fn at(&self, header: usize) -> &[Loop] {
+        self.0.get(header).map_or(&[], Vec::as_slice)
     }
+
+    /// Returns whether any loop is headed at `block`.
+    pub(super) fn is_header(&self, block: usize) -> bool {
+        self.0.contains_key(block)
+    }
+}
+
+/// Finds every `for` loop from its prep block.
+///
+/// The header is the body target of the prep block. The latch is the
+/// predecessor of the header that ends in the matching loop instruction, if
+/// it is reachable.
+///
+/// A walk back from the latch stops at the header, so it misses the body of
+/// an inner loop that shares the header. The `for` loop is the outer one, so
+/// its body also takes in the natural loop of its header from `naturals`.
+fn for_loops(
+    graph: &RegionGraph,
+    reachable: &IndexSet<usize>,
+    naturals: &IndexMap<usize, NaturalLoop>,
+) -> Vec<(NaturalLoop, LoopKind)> {
+    let mut loops = Vec::new();
+    for prep in reachable.iter().filter(|&block| block != graph.exit()) {
+        let (header, kind) = match &graph[prep].exit {
+            BlockExit::NumericFor {
+                body_edge,
+                exit_edge,
+                variable,
+                start,
+                end,
+                step,
+            } => (
+                body_edge.target,
+                LoopKind::NumericFor {
+                    variable: *variable,
+                    start: *start,
+                    end: *end,
+                    step: *step,
+                    exit: exit_edge.target,
+                },
+            ),
+            BlockExit::GenericFor {
+                body_edge,
+                exit_edge,
+                variables,
+                values,
+            } => (
+                body_edge.target,
+                LoopKind::GenericFor {
+                    variables: variables.to_vec(),
+                    values: *values,
+                    exit: exit_edge.target,
+                },
+            ),
+            _ => continue,
+        };
+
+        let latch = graph
+            .predecessors(header)
+            .find(|&pred| reachable.contains(pred) && is_for_latch(&graph[pred].exit, header));
+        let mut body = latch.map_or_else(
+            || [header].into_iter().collect(),
+            |latch| natural_loop_body(graph, header, latch, reachable),
+        );
+        if let Some(inner) = naturals.get(header) {
+            body.extend(inner.body.iter());
+        }
+        let natural = NaturalLoop::new(graph, header, latch.into_iter().collect(), body);
+        loops.push((natural, kind));
+    }
+
+    loops
 }
 
 /// Finds every natural loop from the backedges of the graph, keyed by header.
 ///
 /// All backedges to one header form a single loop, so loops that share a
-/// header, such as directly nested `repeat` loops, are merged into one.
+/// header, such as directly nested `repeat` loops, are merged into one. The
+/// backedge of a `for` loop belongs to [`for_loops`] and is skipped here.
 ///
 /// The loops of a reducible graph are either disjoint or nested, so the
 /// natural body of an outer loop already contains every inner loop body.
 fn natural_loops(
     graph: &RegionGraph,
     idoms: &DominatorTree<usize>,
+    reachable: &IndexSet<usize>,
 ) -> IndexMap<usize, NaturalLoop> {
-    let reachable: IndexSet<usize> = graph.reverse_post_order().collect();
-    let mut loops: IndexMap<usize, NaturalLoop> = IndexMap::default();
-
-    for latch in &reachable {
+    let mut backedges: IndexMap<_, IndexSet<_>> = IndexMap::default();
+    for latch in reachable {
         for header in graph.successors(latch) {
-            if !reachable.contains(header) || !idoms.dominates(header, latch) {
+            if !reachable.contains(header)
+                || !idoms.dominates(header, latch)
+                || is_for_latch(&graph[latch].exit, header)
+            {
                 continue;
             }
-            let natural = loops.entry(header).or_insert_with(|| NaturalLoop {
-                header,
-                latches: IndexSet::default(),
-                body: IndexSet::default(),
-                exits: IndexSet::default(),
-            });
-            natural.latches.insert(latch);
-            natural
-                .body
-                .extend(natural_loop_body(graph, header, latch, &reachable));
+            backedges.entry(header).or_default().insert(latch);
         }
     }
 
-    for natural in loops.values_mut() {
-        natural.exits = natural
-            .body
-            .iter()
-            .flat_map(|block| graph.successors(block))
-            .filter(|target| !natural.body.contains(*target))
-            .collect();
-    }
+    backedges
+        .into_iter()
+        .map(|(header, latches)| {
+            let body = latches
+                .iter()
+                .flat_map(|latch| natural_loop_body(graph, header, latch, reachable))
+                .collect();
+            (header, NaturalLoop::new(graph, header, latches, body))
+        })
+        .collect()
+}
 
-    debug_assert!(
-        loops.values().all(|a| loops.values().all(|b| {
-            a.body.is_disjoint(&b.body) || a.body.is_subset(&b.body) || b.body.is_subset(&a.body)
-        })),
-        "loops must be nested or disjoint. is the CFG reducible?"
-    );
-
-    loops
+/// Returns whether `exit` is the loop instruction of a `for` loop headed at `header`.
+fn is_for_latch(exit: &BlockExit, header: usize) -> bool {
+    matches!(
+        exit,
+        BlockExit::NumericForLoop { body_edge, .. } | BlockExit::GenericForLoop { body_edge, .. }
+            if body_edge.target == header
+    )
 }
 
 /// Read-only view over the analyses that loop classification needs.
@@ -270,9 +403,8 @@ struct Classifier<'a> {
 }
 
 impl Classifier<'_> {
-    /// Classifies a natural loop and works out what its source syntax covers.
-    fn classify(&self, natural: NaturalLoop) -> Loop {
-        let kind = self.loop_kind(&natural);
+    /// Works out what the source syntax of a loop covers.
+    fn classify(&self, natural: NaturalLoop, kind: LoopKind) -> Loop {
         let lexical_exits = self.lexical_exits(&natural, &kind);
         let mut lexical_body = self.lexical_body(&natural, &lexical_exits);
         if let LoopKind::While { guard } = &kind {
@@ -297,7 +429,10 @@ impl Classifier<'_> {
             trace.line(1, format_args!("lexical_body = {:?}", lp.lexical_body));
             trace.line(1, format_args!("lexical_exits = {:?}", lp.lexical_exits));
             trace.line(1, format_args!("break_paths = {:?}", lp.break_paths));
-            trace.line(1, format_args!("continue_point = {}", lp.continue_point()));
+            trace.line(
+                1,
+                format_args!("continue_point = {:?}", lp.continue_point()),
+            );
             trace.line(1, format_args!("tails = {:?}", lp.tails));
             trace.line(1, format_args!("body_entry = {}", lp.body_entry()));
             trace.line(1, format_args!("until_latch = {:?}", lp.until_latch()));
@@ -340,19 +475,20 @@ impl Classifier<'_> {
     /// Returns the canonical exit targets for a loop kind.
     ///
     /// These are the first blocks _outside_ the loop that post-loop code lands on.
-    /// - For `NumericFor` it is the exit of the prep block.
-    /// - For `RepeatUntil` and `GenericFor` it is the non-header successor of
-    ///   the single latch.
+    /// - For `NumericFor` and `GenericFor` it is the exit of the prep block.
+    /// - For `RepeatUntil` it is the non-header successor of the single latch.
     /// - For `While` it is the else target of the guard.
     /// - For `Infinite`, it is the common post-dominator of all natural exits if one
     ///   exists, otherwise all natural exits.
     fn lexical_exits(&self, natural: &NaturalLoop, kind: &LoopKind) -> IndexSet<usize> {
         match kind {
-            LoopKind::NumericFor { exit, .. } => [*exit].into_iter().collect(),
-            LoopKind::RepeatUntil { .. } | LoopKind::GenericFor { .. } => {
+            LoopKind::NumericFor { exit, .. } | LoopKind::GenericFor { exit, .. } => {
+                [*exit].into_iter().collect()
+            }
+            LoopKind::RepeatUntil { .. } => {
                 let latch = natural
                     .single_latch()
-                    .expect("post-test loops have a single latch");
+                    .expect("`repeat` loops have a single latch");
                 self.graph
                     .successors(latch)
                     .filter(|target| *target != natural.header)
@@ -370,9 +506,9 @@ impl Classifier<'_> {
     ///
     /// A tail ends an iteration and still holds body statements, so it is
     /// emitted as part of the body. The tails of a `while` or infinite loop
-    /// are its latches other than the header. A `for` loop has its latch as a
-    /// tail when the latch has statements. A `repeat` loop has none, because
-    /// its latch is the `until` latch.
+    /// are its latches other than the header. A `repeat` loop has none,
+    /// because its latch is the `until` latch. A `for` loop has none either,
+    /// because its latch holds only the loop instruction.
     fn tails(&self, natural: &NaturalLoop, kind: &LoopKind) -> IndexSet<usize> {
         match kind {
             LoopKind::While { .. } | LoopKind::Infinite => natural
@@ -380,96 +516,24 @@ impl Classifier<'_> {
                 .iter()
                 .filter(|latch| *latch != natural.header)
                 .collect(),
-            LoopKind::NumericFor { .. } | LoopKind::GenericFor { .. }
-                if let Some(latch) = natural.single_latch()
-                    && !self.graph[latch].instrs.is_empty() =>
-            {
-                [latch].into_iter().collect()
+            LoopKind::NumericFor { .. } | LoopKind::GenericFor { .. } => {
+                debug_assert!(
+                    natural
+                        .single_latch()
+                        .is_none_or(|latch| self.graph[latch].instrs.is_empty()),
+                    "the latch of a `for` loop holds only the loop instruction"
+                );
+                IndexSet::default()
             }
-            _ => IndexSet::default(),
+            LoopKind::RepeatUntil { .. } => IndexSet::default(),
         }
     }
 
-    /// Returns the source syntax of a natural loop, judged by its typed exits
-    /// and branch placement.
+    /// Returns the source syntax of a loop that no prep block starts, judged
+    /// by its branch placement.
     fn loop_kind(&self, natural: &NaturalLoop) -> LoopKind {
         let trace = self.diagnostics.at(LogLevel::Trace, LogTarget::Region);
         trace.line(0, format_args!("loop_kind: natural = {:?}", natural));
-
-        if let Some(latch) = natural.single_latch()
-            && let BlockExit::NumericForLoop {
-                body_edge,
-                exit_edge,
-            } = &self.graph[latch].exit
-            && body_edge.target == natural.header
-        {
-            let prep_block = self.graph.predecessors(natural.header).find(|&pred| {
-                matches!(
-                    &self.graph[pred].exit,
-                    BlockExit::NumericFor {
-                        body_edge: prep_body,
-                        exit_edge: prep_exit,
-                        ..
-                    } if prep_body.target == body_edge.target
-                       && (prep_exit.target == exit_edge.target
-                           // Luau can duplicate a return-only bytecode block after one
-                           // branch on O1 and O2. FORNPREP skips to the shared return
-                           // while FORNLOOP falls through to the duplicate return block.
-                           //
-                           // Dedicated test case: controlflow37.luau
-                           || blocks_return_same_values(&self.graph[prep_exit.target], &self.graph[exit_edge.target]))
-                )
-            });
-
-            if let Some(prep_block) = prep_block
-                && let BlockExit::NumericFor {
-                    variable,
-                    start,
-                    end,
-                    step,
-                    exit_edge,
-                    ..
-                } = &self.graph[prep_block].exit
-            {
-                trace.line(1, format_args!("kind = NumericFor"));
-
-                return LoopKind::NumericFor {
-                    variable: *variable,
-                    start: *start,
-                    end: *end,
-                    step: *step,
-                    exit: exit_edge.target,
-                };
-            }
-        }
-
-        if let Some(latch) = natural.single_latch()
-            && let BlockExit::GenericForLoop { body_edge, .. } = &self.graph[latch].exit
-            && body_edge.target == natural.header
-        {
-            let prep_block = self.graph.predecessors(natural.header).find(|&pred| {
-                matches!(
-                    &self.graph[pred].exit,
-                    BlockExit::GenericFor {
-                        body_edge: prep_body,
-                        ..
-                    } if prep_body.target == body_edge.target
-                )
-            });
-
-            if let Some(prep_block) = prep_block
-                && let BlockExit::GenericFor {
-                    variables, values, ..
-                } = &self.graph[prep_block].exit
-            {
-                trace.line(1, format_args!("kind = GenericFor"));
-
-                return LoopKind::GenericFor {
-                    variables: variables.to_vec(),
-                    values: *values,
-                };
-            }
-        }
 
         // If the latch condition has one edge back to the header and one edge out,
         // this is a post-test loop. The latch owns the condition.
@@ -646,47 +710,4 @@ fn natural_loop_body(
     }
 
     body
-}
-
-/// Returns whether two blocks only construct and return the same value pack.
-fn blocks_return_same_values(left: &Block, right: &Block) -> bool {
-    let (
-        Block {
-            instrs: left_instrs,
-            exit: BlockExit::Return(left_return),
-            ..
-        },
-        Block {
-            instrs: right_instrs,
-            exit: BlockExit::Return(right_return),
-            ..
-        },
-    ) = (left, right)
-    else {
-        return false;
-    };
-    let (
-        [
-            Instr::MakePack {
-                out: left_pack,
-                head: left_head,
-                tail: left_tail,
-            },
-        ],
-        [
-            Instr::MakePack {
-                out: right_pack,
-                head: right_head,
-                tail: right_tail,
-            },
-        ],
-    ) = (left_instrs.as_slice(), right_instrs.as_slice())
-    else {
-        return false;
-    };
-
-    left_return == left_pack
-        && right_return == right_pack
-        && left_head == right_head
-        && left_tail == right_tail
 }
