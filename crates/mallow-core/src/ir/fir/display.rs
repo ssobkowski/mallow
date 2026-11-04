@@ -340,7 +340,6 @@ impl<W: StyledWrite> IrWriter<'_, '_, W> {
             BlockExit::GenericFor {
                 body_edge,
                 exit_edge,
-                loop_block,
                 variables,
                 values,
             } => {
@@ -352,9 +351,7 @@ impl<W: StyledWrite> IrWriter<'_, '_, W> {
                 self.w.write_str("] -> ")?;
                 self.edge(body_edge)?;
                 self.w.write_str(", ")?;
-                self.edge(exit_edge)?;
-                self.w.write_str(", loop ")?;
-                self.block(*loop_block)
+                self.edge(exit_edge)
             }
             BlockExit::GenericForLoop {
                 body_edge,

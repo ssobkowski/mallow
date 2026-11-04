@@ -1570,7 +1570,6 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
             RawBlockExit::ForgPrep {
                 base,
                 body_block,
-                loop_block,
                 exit_block,
             } => {
                 self.flush_pending();
@@ -1588,7 +1587,6 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
                 BlockExit::GenericFor {
                     body_edge: Edge::empty(*body_block),
                     exit_edge: Edge::empty(*exit_block),
-                    loop_block: *loop_block,
                     variables,
                     values,
                 }
@@ -1872,7 +1870,7 @@ fn remap_raw_exit(exit: &mut RawBlockExit, old_to_new: &[Option<usize>]) {
 }
 
 /// Returns every block referenced by a raw exit.
-fn raw_exit_references_mut(exit: &mut RawBlockExit) -> SmallVec<[&mut usize; 3]> {
+fn raw_exit_references_mut(exit: &mut RawBlockExit) -> SmallVec<[&mut usize; 2]> {
     match exit {
         RawBlockExit::Jump(target) | RawBlockExit::Fallthrough(target) => smallvec![target],
         RawBlockExit::CondJump {
@@ -1890,17 +1888,16 @@ fn raw_exit_references_mut(exit: &mut RawBlockExit) -> SmallVec<[&mut usize; 3]>
             exit_block: else_block,
             ..
         }
+        | RawBlockExit::ForgPrep {
+            body_block: then_block,
+            exit_block: else_block,
+            ..
+        }
         | RawBlockExit::ForgLoop {
             body_block: then_block,
             exit_block: else_block,
             ..
         } => smallvec![then_block, else_block],
-        RawBlockExit::ForgPrep {
-            body_block,
-            loop_block,
-            exit_block,
-            ..
-        } => smallvec![body_block, loop_block, exit_block],
         RawBlockExit::Return { .. } => SmallVec::new(),
     }
 }
@@ -2258,9 +2255,6 @@ fn compact_blocks(blocks: Vec<Option<Block>>) -> ControlFlowGraph<Block> {
     for block in &mut kept {
         for edge in block.exit.edges_mut() {
             renumber(&mut edge.target);
-        }
-        if let BlockExit::GenericFor { loop_block, .. } = &mut block.exit {
-            renumber(loop_block);
         }
     }
 

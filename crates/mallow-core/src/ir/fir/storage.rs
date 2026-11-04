@@ -51,24 +51,6 @@ impl Storage {
             }
 
             loop_values.extend(block.exit.defined_values());
-            if let BlockExit::GenericFor {
-                loop_block,
-                variables: init_variables,
-                ..
-            } = &block.exit
-            {
-                let BlockExit::GenericForLoop {
-                    variables: body_variables,
-                    ..
-                } = &cfg[*loop_block].exit
-                else {
-                    unreachable!("raw CFG validation guarantees the generic loop target")
-                };
-
-                for (entry, body) in init_variables.iter().zip(body_variables) {
-                    groups.union(*entry, *body);
-                }
-            }
         }
 
         let storage: IndexMap<_, _> = function

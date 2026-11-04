@@ -452,9 +452,8 @@ impl Classifier<'_> {
                     &self.graph[pred].exit,
                     BlockExit::GenericFor {
                         body_edge: prep_body,
-                        loop_block,
                         ..
-                    } if prep_body.target == body_edge.target && *loop_block == latch
+                    } if prep_body.target == body_edge.target
                 )
             });
 

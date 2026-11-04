@@ -362,9 +362,6 @@ pub enum BlockExit {
         /// First block after the loop. It runs when the first iterator call
         /// ends the loop, so the body runs zero times.
         exit_edge: Edge,
-        /// Block that ends in the matching [`BlockExit::GenericForLoop`].
-        /// This is structural metadata and not a CFG edge.
-        loop_block: usize,
         /// Values produced for the source loop variables.
         variables: SmallVec<[ValueId; 3]>,
         /// Iterator, state, and initial control values.

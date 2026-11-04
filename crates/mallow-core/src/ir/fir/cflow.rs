@@ -57,7 +57,6 @@ pub enum RawBlockExit {
     ForgPrep {
         base: u8,
         body_block: usize,
-        loop_block: usize,
         exit_block: usize,
     },
     ForgLoop {
@@ -357,7 +356,6 @@ pub fn build_raw_from_proto<'p>(proto: &'p Proto) -> Result<Vec<RawBlock<'p>>> {
                 RawBlockExit::ForgPrep {
                     base,
                     body_block: block_idx + 1,
-                    loop_block,
                     exit_block: loop_block + 1,
                 }
             }
