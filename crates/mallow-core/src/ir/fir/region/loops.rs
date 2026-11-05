@@ -152,12 +152,8 @@ impl Loop {
     }
 
     /// Returns whether an edge to `target` is a `continue`.
-    ///
-    /// That is the case when `target` is the continue point and holds no body
-    /// statements. A continue point that is also a tail is reached by falling
-    /// through, because its statements still have to run.
     pub(super) fn is_continue(&self, target: usize) -> bool {
-        self.continue_point() == Some(target) && !self.tails.contains(target)
+        self.continue_point() == Some(target)
     }
 
     /// Returns the latch whose test is the `until` condition, for `repeat` loops.
@@ -448,25 +444,21 @@ impl Classifier<'_> {
     /// the natural body and expands to include any block reachable from inside
     /// without crossing a lexical exit. This matters when a branch inside the
     /// loop jumps forward to a block that is not part of the cycle but still
-    /// executes before the loop exits.
+    /// executes before the loop exits. The virtual exit holds no code, so it
+    /// is never part of the body.
     fn lexical_body(&self, natural: &NaturalLoop, exits: &IndexSet<usize>) -> IndexSet<usize> {
+        let virtual_exit = self.graph.exit();
         let mut body = natural.body.clone();
         let mut stack: Vec<_> = body
             .iter()
             .flat_map(|block| self.graph.successors(block))
-            .filter(|target| !body.contains(target) && !exits.contains(target))
             .collect();
 
         while let Some(node) = stack.pop() {
-            if exits.contains(node) || !body.insert(node) {
+            if node == virtual_exit || exits.contains(node) || !body.insert(node) {
                 continue;
             }
-
-            stack.extend(
-                self.graph
-                    .successors(node)
-                    .filter(|target| !body.contains(target) && !exits.contains(target)),
-            );
+            stack.extend(self.graph.successors(node));
         }
 
         body

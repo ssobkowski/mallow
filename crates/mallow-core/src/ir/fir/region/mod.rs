@@ -196,6 +196,11 @@
 //! 2. Otherwise it searches the scope for the block that both branches reach
 //!    soonest. See [`Structurer::scoped_follow`].
 //!
+//! The block from either step is the follow only when every path from the
+//! branches that skips it ends in a `break`, `continue` or `return`. The code after
+//! the `if` starts at the follow, so a path that gets past it some other way has
+//! no place in the source. Otherwise the conditional has no follow.
+//!
 //! The second step matters inside loops. Every path in a loop body goes back to
 //! the header or leaves the loop, so the nearest post-dominator of a conditional
 //! in the body often lies at the end of the loop or after it. The search inside
@@ -205,20 +210,28 @@
 //!
 //! Luau has no `goto`, so every edge in the graph becomes one of four things: the
 //! next statement, a `break`, a `continue` or a `return`. Edges inside a scope
-//! lead to the next statement. A block that returns becomes a `return`. An edge
-//! that leaves the scope takes the first rule that fits:
+//! lead to the next statement. A block that returns becomes a `return`.
 //!
-//! 1. An edge to a follow leads to the next statement, which the enclosing scope
-//!    emits.
-//! 2. An edge to the continue point becomes a `continue`. A tail at the end of
-//!    the loop body is the exception. Its jump back is the implicit continue,
-//!    which the loop syntax already expresses. An edge into the `until` latch
-//!    also leads to the next statement, because the latch is emitted last in the
-//!    body.
+//! Every scope has a **fallthrough**. That is the block that runs right after the
+//! code of the scope ends. A branch falls through to the follow of its
+//! conditional. A branch of a conditional with no follow ends where the enclosing
+//! scope ends, so it falls through to the same block. An edge that leaves a scope
+//! takes the first rule that fits:
+//!
+//! 1. An edge to the fallthrough leads to the next statement, which an enclosing
+//!    scope emits.
+//! 2. An edge to the continue point of the current loop becomes a `continue`.
+//!    `nir::passes::jumps` drops the one at the end of a loop body again.
 //! 3. An edge to a lexical exit of the current loop becomes a `break`.
-//! 4. Any other edge leads to the next statement of an enclosing scope.
+//! 4. An edge to a block that leads straight to a `return` becomes a copy of the
+//!    blocks on the way and the `return`. Luau often shares one such block
+//!    between several branches, and each of them gets its own copy.
+//! 5. Any other edge fails structuring.
 //!
-//! See [`Structurer::structure_block`] and [`Structurer::structure_conditional`].
+//! The follow of a conditional is chosen so that its branches only need rules 1
+//! to 4. See [Follows](#follows).
+//!
+//! See [`Structurer::leave`] and [`Structurer::jump`].
 //!
 //! # Glossary
 //!
@@ -261,7 +274,7 @@ mod loops;
 use std::collections::VecDeque;
 use std::fmt;
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use decision::{Decision, Reducer};
 use either::Either;
 use loops::{Loop, LoopKind, Loops};
@@ -433,23 +446,25 @@ struct Scope<'l> {
     blocks: IndexSet<usize>,
     /// Blocks where sequencing stops.
     exits: IndexSet<usize>,
-    /// Exits that the scope reaches by falling through, such as the follow
-    /// of the conditional that this scope is a branch of.
-    follows: IndexSet<usize>,
-    /// Whether the end of this scope is the tail of its loop.
+    /// The block that runs right after the code of this scope ends.
     ///
-    /// This holds for a loop body itself. There, the jump back to the
-    /// header is the loop's implicit continue. The loop syntax expresses it,
-    /// so it emits no statement. A conditional branch inside the body ends
-    /// at the branch follow instead, so the same jump there becomes an
-    /// explicit `continue`. Otherwise the other branch would silently inherit
-    /// it.
-    at_loop_tail: bool,
+    /// A branch of a conditional falls through to the follow of that
+    /// conditional. A branch of a conditional with no follow ends where the
+    /// enclosing scope ends, so it falls through to the same block. The
+    /// function and every loop body have none. A jump that ends a loop body
+    /// is spelled as a `continue`, which `nir::passes::jumps` drops again at
+    /// the end of the body.
+    fallthrough: Option<usize>,
     /// The loop whose body this scope is part of, if any.
     current_loop: Option<&'l Loop>,
 }
 
 impl Scope<'_> {
+    /// Returns whether sequencing in this scope goes on at `block`.
+    fn owns(&self, block: usize) -> bool {
+        self.blocks.contains(block) && !self.exits.contains(block)
+    }
+
     /// Returns the latch whose test is the `until` condition of the current loop.
     ///
     /// The latch's statements belong to the body, but its conditional jump is
@@ -486,12 +501,12 @@ impl Scope<'_> {
     /// Returns whether a decision in this scope may use up `block`.
     ///
     /// The block must belong to this scope and have no other role in it. A
-    /// scope exit, a follow, the `until` latch, and the continue point and
+    /// scope exit, the fallthrough, the `until` latch, and the continue point and
     /// break paths of the current loop all stay out.
     fn can_merge(&self, block: usize) -> bool {
         self.blocks.contains(block)
             && !self.exits.contains(block)
-            && !self.follows.contains(block)
+            && self.fallthrough != Some(block)
             && self.until_latch() != Some(block)
             && self.current_loop.is_none_or(|lp| {
                 lp.continue_point() != Some(block) && !lp.break_paths.contains(block)
@@ -638,15 +653,14 @@ impl<'f, 'd> Structurer<'f, 'd> {
     }
 
     /// Recursively structures the region graph into a [`Shape`] tree.
-    fn structure(&self) -> Shape {
+    fn structure(&self) -> Result<Shape> {
         let blocks = self.graph.reverse_post_order().collect();
         let exits = [self.graph.exit()].into_iter().collect();
         let scope = Scope {
             entry: self.graph.entry(),
             blocks,
             exits,
-            follows: IndexSet::default(),
-            at_loop_tail: false,
+            fallthrough: None,
             current_loop: None,
         };
 
@@ -654,14 +668,16 @@ impl<'f, 'd> Structurer<'f, 'd> {
     }
 
     /// Recursively structures the given scope into a [`Shape`] tree.
-    fn structure_scope(&self, scope: &Scope) -> Shape {
+    ///
+    /// Sequencing stops at a block the scope does not own. The edge into that
+    /// block leaves the scope, and [`Structurer::leave`] spells it.
+    fn structure_scope(&self, scope: &Scope) -> Result<Shape> {
         let trace = self.diagnostics.at(LogLevel::Trace, LogTarget::Region);
         trace.block("scope:", |trace| {
             trace.line(1, format_args!("entry = {}", scope.entry));
             trace.line(1, format_args!("blocks = {:?}", scope.blocks));
             trace.line(1, format_args!("exits = {:?}", scope.exits));
-            trace.line(1, format_args!("follows = {:?}", scope.follows));
-            trace.line(1, format_args!("at_loop_tail = {}", scope.at_loop_tail));
+            trace.line(1, format_args!("fallthrough = {:?}", scope.fallthrough));
             trace.line(
                 1,
                 format_args!("current_loop = {:?}", scope.current_loop.map(Loop::header)),
@@ -672,12 +688,7 @@ impl<'f, 'd> Structurer<'f, 'd> {
         let mut visited = IndexSet::default();
         let mut current = scope.entry;
 
-        visited.insert(self.graph.exit()); // virtual exit
-
-        while scope.blocks.contains(current)
-            && !scope.exits.contains(current)
-            && visited.insert(current)
-        {
+        while scope.owns(current) && visited.insert(current) {
             trace.line(1, format_args!("visit block {}", current));
 
             if scope.until_latch() == Some(current) {
@@ -692,29 +703,11 @@ impl<'f, 'd> Structurer<'f, 'd> {
                     2,
                     format_args!("recognized loop {:?}, next = {:?}", lp.header(), next),
                 );
-                shapes.push(self.structure_loop(lp));
+                shapes.push(self.structure_loop(lp)?);
 
                 let Some(next) = next else {
                     break;
                 };
-                if scope.exits.contains(next) {
-                    if !scope.at_loop_tail
-                        && scope.current_loop.is_some_and(|lp| lp.is_continue(next))
-                    {
-                        trace.line(
-                            2,
-                            format_args!("nested loop exits to outer continuation -> continue"),
-                        );
-                        shapes.push(Shape::Continue);
-                    } else if scope
-                        .current_loop
-                        .is_some_and(|lp| lp.lexical_exits.contains(next))
-                    {
-                        trace.line(2, format_args!("nested loop exits outer loop -> break"));
-                        shapes.push(Shape::Break);
-                    }
-                    break;
-                }
                 current = next;
                 continue;
             }
@@ -737,7 +730,7 @@ impl<'f, 'd> Structurer<'f, 'd> {
                     shapes.push(Shape::Block { block: current });
                 }
 
-                shapes.push(self.structure_conditional(conditional, scope));
+                shapes.push(self.structure_conditional(conditional, scope)?);
 
                 let Some(follow) = follow else {
                     break;
@@ -746,46 +739,104 @@ impl<'f, 'd> Structurer<'f, 'd> {
                 continue;
             }
 
-            shapes.push(self.structure_block(current, scope));
-
-            let next = self
-                .graph
-                .successors(current)
-                .find(|succ| scope.blocks.contains(succ) || scope.exits.contains(succ));
-
-            let Some(next) = next else {
-                trace.line(2, format_args!("no in-scope successor"));
-                break;
-            };
-
-            if scope.exits.contains(next) {
-                trace.line(2, format_args!("next block {} is a scope exit", next));
-                break;
+            shapes.push(Shape::Block { block: current });
+            match &self.graph[current].exit {
+                BlockExit::Jump(edge) | BlockExit::Fallthrough(edge) => {
+                    trace.line(2, format_args!("next block = {}", edge.target));
+                    current = edge.target;
+                }
+                // The prep block of a `for` loop leads into the loop, which
+                // is recognized at the header.
+                BlockExit::NumericFor { body_edge, .. }
+                | BlockExit::GenericFor { body_edge, .. } => current = body_edge.target,
+                BlockExit::Return(values) => {
+                    shapes.push(Shape::Return { values: *values });
+                    break;
+                }
+                // The latch of a `for` loop ends its body, and the loop
+                // syntax spells its jumps. Every branch is a conditional.
+                BlockExit::NumericForLoop { .. }
+                | BlockExit::GenericForLoop { .. }
+                | BlockExit::Branch { .. } => break,
             }
-
-            trace.line(2, format_args!("next block = {}", next));
-            current = next;
         }
 
-        if scope.blocks.contains(current) && !scope.exits.contains(current) {
-            trace.line(
-                1,
-                format_args!(
-                    "stopped at block {} after revisit or terminal stop",
-                    current
-                ),
-            );
+        if scope.owns(current) {
+            trace.line(1, format_args!("stopped at block {}", current));
         } else {
-            trace.line(1, format_args!("stopped before block {}", current));
+            trace.line(1, format_args!("leaves to block {}", current));
+            shapes.push(self.leave(current, scope)?);
         }
 
-        Shape::sequence(shapes)
+        Ok(Shape::sequence(shapes))
+    }
+
+    /// Returns the jump that leaves `scope` for `target`.
+    ///
+    /// Reaching the fallthrough of the scope needs no statement. Every other
+    /// target needs a [`Structurer::jump`].
+    fn leave(&self, target: usize, scope: &Scope) -> Result<Shape> {
+        if scope.fallthrough == Some(target) {
+            return Ok(Shape::sequence(Vec::new()));
+        }
+        let Some(jump) = self.jump(target, scope) else {
+            bail!(
+                "cannot structure the jump from scope at bb{} to bb{target}",
+                scope.entry
+            )
+        };
+        Ok(jump)
+    }
+
+    /// Returns the statement that goes from anywhere in `scope` to `target`,
+    /// if Luau can spell one.
+    ///
+    /// Luau has no `goto`. See [Jumps](self#jumps) for the rules.
+    fn jump(&self, target: usize, scope: &Scope) -> Option<Shape> {
+        if target == self.graph.exit() {
+            // Only a return reaches the virtual exit, and it spells its own jump.
+            return Some(Shape::sequence(Vec::new()));
+        }
+        if let Some(lp) = scope.current_loop {
+            if lp.is_continue(target) {
+                return Some(Shape::Continue);
+            }
+            if lp.lexical_exits.contains(target) {
+                return Some(Shape::Break);
+            }
+        }
+        self.returning_path(target)
+    }
+
+    /// Returns a copy of the blocks from `target` up to the return they lead
+    /// to, if no branch comes first.
+    ///
+    /// Such blocks run last in their function, so a copy of them can stand
+    /// in for a jump to `target` anywhere.
+    fn returning_path(&self, target: usize) -> Option<Shape> {
+        let mut shapes = Vec::new();
+        let mut block = target;
+        let mut visited = IndexSet::default();
+
+        while visited.insert(block) {
+            shapes.push(Shape::Block { block });
+            match &self.graph[block].exit {
+                BlockExit::Jump(edge) | BlockExit::Fallthrough(edge) => block = edge.target,
+                BlockExit::Return(values) => {
+                    shapes.push(Shape::Return { values: *values });
+                    return Some(Shape::sequence(shapes));
+                }
+                _ => return None,
+            }
+        }
+
+        None
     }
 
     /// Structures a loop that the enclosing scope contains.
     ///
     /// See: [`Structurer::recognize_loop`]
-    fn structure_loop(&self, lp: &Loop) -> Shape {
+    fn structure_loop(&self, lp: &Loop) -> Result<Shape> {
         let mut exits = lp.lexical_exits.clone();
         if matches!(lp.kind, LoopKind::While { .. }) {
             // The guard is not part of the body, so jumping back to it ends
@@ -796,13 +847,12 @@ impl<'f, 'd> Structurer<'f, 'd> {
             entry: lp.body_entry(),
             blocks: lp.lexical_body.clone(),
             exits,
-            follows: IndexSet::default(),
-            at_loop_tail: true,
+            fallthrough: None,
             current_loop: Some(lp),
         };
-        let body = Box::new(self.structure_scope(&body));
+        let body = Box::new(self.structure_scope(&body)?);
 
-        match &lp.kind {
+        Ok(match &lp.kind {
             LoopKind::While { guard } => Shape::While {
                 condition: guard.predicate.clone(),
                 body,
@@ -835,7 +885,7 @@ impl<'f, 'd> Structurer<'f, 'd> {
                 condition: Predicate::True,
                 body,
             },
-        }
+        })
     }
 
     /// Returns the loop headed at `header` if `scope` contains its whole
@@ -875,10 +925,14 @@ impl<'f, 'd> Structurer<'f, 'd> {
     ///
     /// The follow is usually the nearest post-dominator of the head outside
     /// the decision. It counts when the scope owns it, or when it is the
-    /// follow of an enclosing conditional, because nested conditionals may
-    /// rejoin there.
+    /// fallthrough of the scope, because nested conditionals may rejoin
+    /// there.
     ///
     /// Otherwise [`Structurer::scoped_follow`] searches for one inside the scope.
+    ///
+    /// Either way, every path from the branches that skips the follow has to
+    /// leave the scope through a [`Structurer::jump`]. The code after the `if`
+    /// starts at the follow, so no other path could get past it.
     fn find_follow(&self, decision: &Decision, scope: &Scope) -> Option<usize> {
         let mut ipdom = self.ipdoms.idom(decision.head);
         while let Some(block) = ipdom
@@ -887,12 +941,19 @@ impl<'f, 'd> Structurer<'f, 'd> {
             ipdom = self.ipdoms.idom(block);
         }
 
+        let branch_exits = scope.branch_exits(None);
+        let is_reachable_follow = |follow: usize| {
+            !self.skips_follow(decision.then_target, follow, scope, &branch_exits)
+                && !self.skips_follow(decision.else_target, follow, scope, &branch_exits)
+        };
+
         ipdom
             .filter(|&ipdom| {
                 (scope.blocks.contains(ipdom) && !scope.exits.contains(ipdom))
-                    || scope.follows.contains(ipdom)
+                    || scope.fallthrough == Some(ipdom)
             })
             .or_else(|| self.scoped_follow(decision.then_target, decision.else_target, scope))
+            .filter(|&follow| is_reachable_follow(follow))
     }
 
     /// Finds the first block inside the scope that both branches reach.
@@ -925,6 +986,34 @@ impl<'f, 'd> Structurer<'f, 'd> {
                 )
             })
             .map(|(node, _, _)| node)
+    }
+
+    /// Returns whether a path from `entry` leaves the scope past `follow`
+    /// to a block that no [`Structurer::jump`] reaches.
+    fn skips_follow(
+        &self,
+        entry: usize,
+        follow: usize,
+        scope: &Scope,
+        branch_exits: &IndexSet<usize>,
+    ) -> bool {
+        let mut visited = IndexSet::default();
+        let mut stack = vec![entry];
+
+        while let Some(node) = stack.pop() {
+            if node == follow || !visited.insert(node) {
+                continue;
+            }
+            if !scope.blocks.contains(node) || branch_exits.contains(node) {
+                if self.jump(node, scope).is_none() {
+                    return true;
+                }
+                continue;
+            }
+            stack.extend(self.graph.successors(node));
+        }
+
+        false
     }
 
     /// Returns every follow candidate reachable from one conditional branch.
@@ -969,7 +1058,7 @@ impl<'f, 'd> Structurer<'f, 'd> {
 
     /// Structures a [`Conditional`] into a [`Shape::If`] by recursively
     /// structuring its then and else branches.
-    fn structure_conditional(&self, conditional: Conditional, scope: &Scope) -> Shape {
+    fn structure_conditional(&self, conditional: Conditional, scope: &Scope) -> Result<Shape> {
         let branch_exits = scope.branch_exits(conditional.follow);
         let decision = &conditional.decision;
 
@@ -985,7 +1074,7 @@ impl<'f, 'd> Structurer<'f, 'd> {
         let owned_boundary_entry = |entry: usize| {
             Some(entry) != conditional.follow
                 && scope.until_latch() != Some(entry)
-                && !scope.follows.contains(entry)
+                && scope.fallthrough != Some(entry)
                 && scope
                     .current_loop
                     .is_some_and(|lp| lp.tails.contains(entry) || lp.break_paths.contains(entry))
@@ -1013,50 +1102,11 @@ impl<'f, 'd> Structurer<'f, 'd> {
                 format_args!("build_branch entry = {}, blocks = {:?}", entry, blocks),
             );
 
-            if blocks.is_empty() {
-                // If the branch naturally falls through to the follow, it's just empty.
-                if Some(entry) == conditional.follow {
-                    trace.line(2, format_args!("empty branch falls through to follow"));
-                    return Shape::sequence(Vec::new());
-                }
-                if Some(entry) == scope.until_latch() {
-                    trace.line(2, format_args!("empty branch reaches `until` latch"));
-                    return Shape::sequence(Vec::new());
-                }
-                if scope.follows.contains(entry) {
-                    trace.line(2, format_args!("empty branch reaches outer follow"));
-                    return Shape::sequence(Vec::new());
-                }
-
-                // If the branch jumps out of the region entirely, map it to the correct exit instruction.
-                if let Some(lp) = scope.current_loop {
-                    if lp.is_continue(entry) {
-                        trace.line(
-                            2,
-                            format_args!("empty branch reaches loop continuation -> continue"),
-                        );
-                        return Shape::Continue;
-                    }
-                    if lp.lexical_exits.contains(entry) {
-                        trace.line(2, format_args!("empty branch exits loop -> break"));
-                        return Shape::Break;
-                    }
-                }
-
-                // An empty branch means the target is a boundary owned by an
-                // outer scope.
-                //
-                // A shared continuation may itself end in Return, but the edge
-                // is still an ordinary fallthrough from this branch.
-                trace.line(2, format_args!("empty branch reaches outer boundary"));
-                return Shape::sequence(Vec::new());
-            }
-
             let owned_payload_exit = scope.current_loop.and_then(|lp| {
                 lp.tails
                     .iter()
                     .filter(|payload| {
-                        !scope.follows.contains(payload)
+                        scope.fallthrough != Some(*payload)
                             && (Some(*payload) != conditional.follow
                                 || scope.exits.contains(payload))
                     })
@@ -1065,7 +1115,9 @@ impl<'f, 'd> Structurer<'f, 'd> {
                             || single_target(self.graph.successors(entry)) == Some(*payload)
                     })
             });
-            if let Some(payload) = owned_payload_exit {
+            if !blocks.is_empty()
+                && let Some(payload) = owned_payload_exit
+            {
                 blocks.insert(payload);
             }
 
@@ -1076,94 +1128,20 @@ impl<'f, 'd> Structurer<'f, 'd> {
                     .iter()
                     .filter(|exit| *exit != entry && Some(*exit) != owned_payload_exit)
                     .collect(),
-                follows: conditional
-                    .follow
-                    .into_iter()
-                    .chain(owned_payload_exit)
-                    .collect(),
-                at_loop_tail: false,
+                fallthrough: conditional.follow.or(scope.fallthrough),
                 current_loop: scope.current_loop,
             };
             self.structure_scope(&branch_scope)
         };
 
-        let then_shape = build_branch(decision.then_target, then_blocks);
-        let else_shape = build_branch(decision.else_target, else_blocks);
+        let then_shape = build_branch(decision.then_target, then_blocks)?;
+        let else_shape = build_branch(decision.else_target, else_blocks)?;
 
-        Shape::If {
+        Ok(Shape::If {
             condition: decision.predicate.clone(),
             then_branch: Box::new(then_shape),
             else_branch: (!else_shape.is_empty()).then(|| Box::new(else_shape)),
-        }
-    }
-
-    /// Emits one block together with any explicit loop or return transfer.
-    fn structure_block(&self, block: usize, scope: &Scope) -> Shape {
-        let trace = self.diagnostics.at(LogLevel::Trace, LogTarget::Region);
-        let block_shape = Shape::Block { block };
-
-        match &self.graph[block].exit {
-            BlockExit::Jump(edge) | BlockExit::Fallthrough(edge)
-                if scope.follows.contains(edge.target) =>
-            {
-                trace.line(
-                    2,
-                    format_args!("block {} exits to implicit target {}", block, edge.target),
-                );
-                block_shape
-            }
-            BlockExit::Jump(edge) | BlockExit::Fallthrough(edge)
-                if scope
-                    .current_loop
-                    .is_some_and(|lp| lp.is_continue(edge.target)) =>
-            {
-                if scope.until_latch() == Some(edge.target)
-                    && self.ipdoms.idom(block) == Some(edge.target)
-                {
-                    trace.line(
-                        2,
-                        format_args!("block {} reaches `until` latch {}", block, edge.target),
-                    );
-                    return block_shape;
-                }
-
-                if scope.at_loop_tail
-                    && scope
-                        .current_loop
-                        .is_some_and(|lp| lp.tails.contains(block))
-                {
-                    trace.line(
-                        2,
-                        format_args!(
-                            "block {} exits through implicit loop tail to {}",
-                            block, edge.target
-                        ),
-                    );
-                    return block_shape;
-                }
-
-                trace.line(
-                    2,
-                    format_args!("block {} exits to continue target {}", block, edge.target),
-                );
-                Shape::sequence([block_shape, Shape::Continue])
-            }
-            BlockExit::Jump(edge) | BlockExit::Fallthrough(edge)
-                if scope
-                    .current_loop
-                    .is_some_and(|lp| lp.lexical_exits.contains(edge.target)) =>
-            {
-                trace.line(
-                    2,
-                    format_args!("block {} exits to break target {}", block, edge.target),
-                );
-                Shape::sequence([block_shape, Shape::Break])
-            }
-            BlockExit::Return(values) => {
-                Shape::sequence([block_shape, Shape::Return { values: *values }])
-            }
-            _ => block_shape,
-        }
+        })
     }
 
     /// Collects scope-owned blocks reachable before any boundary block.
@@ -1218,5 +1196,5 @@ pub(crate) fn structure(
 ) -> Result<Shape> {
     ensure!(cfg.len() > 0, "cannot structure an empty function");
 
-    Ok(Structurer::new(cfg, folding, diagnostics).structure())
+    Structurer::new(cfg, folding, diagnostics).structure()
 }
