@@ -43,8 +43,10 @@ pub struct Pack;
 pub enum Constant {
     /// The nil value.
     Nil,
-    /// A number value.
-    Number(Number),
+    /// A numeric (float) value.
+    Number(f64),
+    /// A Luau integer value.
+    Integer(i64),
     /// A byte string value.
     String(ByteString),
     /// A boolean value.
@@ -56,26 +58,9 @@ impl fmt::Display for Constant {
         match self {
             Self::Nil => write!(f, "nil"),
             Self::Number(num) => write!(f, "{}", num),
+            Self::Integer(i) => write!(f, "{}i", i),
             Self::String(s) => write!(f, "'{}'", s),
             Self::Bool(b) => write!(f, "{}", b),
-        }
-    }
-}
-
-/// A numeric literal.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Number {
-    /// A 64-bit Luau integer literal.
-    Integer(i64),
-    /// A floating-point literal.
-    Float(f64),
-}
-
-impl std::fmt::Display for Number {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Number::Integer(n) => write!(f, "{}i", n),
-            Number::Float(n) => write!(f, "{}", n),
         }
     }
 }
@@ -96,7 +81,7 @@ pub enum CellOrigin {
     /// One declared upvalue slot in the current function.
     Upvalue(u8),
     /// One open captured register, identified by the site that opened it.
-    CapturedRegister { reg: u8 },
+    CapturedRegister(u8),
 }
 
 /// A value or cell captured by one closure.
@@ -798,7 +783,7 @@ impl Function {
                 };
                 for cell in used {
                     ensure!(
-                        !matches!(self.cells[cell].origin, CellOrigin::CapturedRegister { .. })
+                        !matches!(self.cells[cell].origin, CellOrigin::CapturedRegister(_))
                             || open.contains(&cell),
                         "cell $c{} is used in bb{block_id} without a dominating open",
                         cell.index()

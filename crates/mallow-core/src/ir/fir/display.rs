@@ -405,7 +405,7 @@ impl<W: StyledWrite> IrWriter<'_, '_, W> {
     fn cell(&mut self, cell: &CellId) -> fmt::Result {
         match self.function.cells[*cell].origin {
             CellOrigin::Upvalue(x) => write_styled!(self.w, Style::Upvalue, "$u{x}"),
-            CellOrigin::CapturedRegister { .. } => {
+            CellOrigin::CapturedRegister(_) => {
                 write_styled!(self.w, Style::Upvalue, "$c{}", cell.index())
             }
         }
@@ -441,7 +441,9 @@ impl<W: StyledWrite> IrWriter<'_, '_, W> {
     fn constant(&mut self, constant: &Constant) -> fmt::Result {
         let style = match constant {
             Constant::String(_) => Style::String,
-            Constant::Nil | Constant::Number(_) | Constant::Bool(_) => Style::Number,
+            Constant::Nil | Constant::Number(_) | Constant::Integer(_) | Constant::Bool(_) => {
+                Style::Number
+            }
         };
         write_styled!(self.w, style, "{constant}")
     }

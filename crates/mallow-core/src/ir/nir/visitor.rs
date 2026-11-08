@@ -7,7 +7,7 @@ use smol_str::SmolStr;
 
 use super::{Capture, Expr, Function, LocalId, PackExpr, PackLocalId, Place, Region, Stmt};
 use crate::common::ByteString;
-use crate::ir::fir::{CellId, Constant, Number};
+use crate::ir::fir::{CellId, Constant};
 use crate::ir::nir::{TableItem, TemplatePart};
 
 /// Visits NIR without changing it.
@@ -60,6 +60,7 @@ pub trait Visitor {
         match constant {
             Constant::Nil => {}
             Constant::Number(number) => self.visit_number(*number),
+            Constant::Integer(integer) => self.visit_integer(*integer),
             Constant::String(string) => self.visit_string(string),
             Constant::Bool(value) => self.visit_bool(*value),
         }
@@ -86,7 +87,10 @@ pub trait Visitor {
     fn visit_cell(&mut self, _cell: CellId) {}
 
     /// Visits one numeric constant.
-    fn visit_number(&mut self, _number: Number) {}
+    fn visit_number(&mut self, _number: f64) {}
+
+    /// Visits one integer constant.
+    fn visit_integer(&mut self, _integer: i64) {}
 
     /// Visits one byte string constant.
     fn visit_string(&mut self, _string: &ByteString) {}
@@ -148,6 +152,7 @@ pub trait VisitorMut {
         match constant {
             Constant::Nil => {}
             Constant::Number(number) => self.visit_number(number),
+            Constant::Integer(integer) => self.visit_integer(integer),
             Constant::String(string) => self.visit_string(string),
             Constant::Bool(value) => self.visit_bool(value),
         }
@@ -174,7 +179,10 @@ pub trait VisitorMut {
     fn visit_cell(&mut self, _cell: &mut CellId) {}
 
     /// Visits one mutable numeric constant.
-    fn visit_number(&mut self, _number: &mut Number) {}
+    fn visit_number(&mut self, _number: &mut f64) {}
+
+    /// Visits one mutable integer constant.
+    fn visit_integer(&mut self, _integer: &mut i64) {}
 
     /// Visits one mutable byte string constant.
     fn visit_string(&mut self, _string: &mut ByteString) {}

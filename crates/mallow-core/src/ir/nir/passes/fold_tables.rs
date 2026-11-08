@@ -3,7 +3,7 @@
 //!
 //! Such instructions can be folded only if they appear after an assignment to a table expr.
 
-use crate::ir::fir::{Constant, Number};
+use crate::ir::fir::Constant;
 use crate::ir::nir::visitor::VisitorMut;
 use crate::ir::nir::{Expr, Function, Place, Stmt, TableItem};
 
@@ -120,9 +120,8 @@ impl VisitorMut for Folder {
                                 items.push(TableItem::List(values));
                             } else {
                                 items.extend(values.into_iter().enumerate().map(|(k, val)| {
-                                    let idx_expr = Expr::Constant(Constant::Number(Number::Float(
-                                        base as f64 + k as f64,
-                                    )));
+                                    let idx_expr =
+                                        Expr::Constant(Constant::Number(base as f64 + k as f64));
                                     TableItem::Index(idx_expr, val.clone())
                                 }));
                             }

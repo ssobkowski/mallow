@@ -13,7 +13,7 @@ use crate::bytecode_types::BytecodeTypes;
 use crate::collections::IndexMap;
 use crate::common::is_valid_luau_identifier;
 use crate::il::ProtoId;
-use crate::ir::fir::{CellId, Constant, Number};
+use crate::ir::fir::{CellId, Constant};
 use crate::ir::{Unit, nir};
 use crate::operator::{BinOp, CompoundBinOp};
 use crate::{DecompileOptions, ast};
@@ -890,8 +890,8 @@ fn type_accepts_nil(ty: &ast::Type) -> bool {
 fn constant(value: &Constant) -> ast::Expr {
     ast::Expr::Literal(match value {
         Constant::Nil => ast::Literal::Nil,
-        Constant::Number(Number::Integer(value)) => ast::Literal::Integer(*value),
-        Constant::Number(Number::Float(value)) => ast::Literal::Float(*value),
+        Constant::Number(value) => ast::Literal::Float(*value),
+        Constant::Integer(value) => ast::Literal::Integer(*value),
         Constant::String(value) => ast::Literal::String(value.clone()),
         Constant::Bool(value) => ast::Literal::Bool(*value),
     })

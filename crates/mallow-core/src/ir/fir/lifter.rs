@@ -18,7 +18,7 @@ use crate::il::{
     self, ChildProtoId, ConstId, Count, DecodedInstr, ImportPath, Proto, ProtoId, ProtoTypeInfo,
     reg_add, reg_range,
 };
-use crate::ir::fir::{Cell, CellId, CellOrigin, ControlFlowGraph, Edge, Number};
+use crate::ir::fir::{Cell, CellId, CellOrigin, ControlFlowGraph, Edge};
 use crate::ir::graph::{GraphView as _, GraphViewMut as _};
 use crate::ir::{Debug, DebugLocal, Unit, UserdataTypeMapping};
 use crate::operator::{BinOp, UnOp};
@@ -220,7 +220,7 @@ impl FunctionCaptures {
                     .into_iter()
                     .map(|(site, reg)| {
                         let cell = cells.alloc(Cell {
-                            origin: CellOrigin::CapturedRegister { reg },
+                            origin: CellOrigin::CapturedRegister(reg),
                         });
                         (site, cell)
                     })
@@ -931,7 +931,7 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
             Some(il::Constant::Number(value)) => *value,
             _ => bail!("arithmetic constant {id:?} is not a number"),
         };
-        Ok(self.constant(ir::Constant::Number(Number::Float(value))))
+        Ok(self.constant(ir::Constant::Number(value)))
     }
 
     /// Emits one proto constant and all instructions needed to construct it.
@@ -945,12 +945,8 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
         Ok(match constant {
             il::Constant::Nil => self.constant(ir::Constant::Nil),
             il::Constant::Boolean(value) => self.constant(ir::Constant::Bool(*value)),
-            il::Constant::Number(value) => {
-                self.constant(ir::Constant::Number(Number::Float(*value)))
-            }
-            il::Constant::Integer(value) => {
-                self.constant(ir::Constant::Number(Number::Integer(*value)))
-            }
+            il::Constant::Number(value) => self.constant(ir::Constant::Number(*value)),
+            il::Constant::Integer(value) => self.constant(ir::Constant::Integer(*value)),
             il::Constant::String(string) => {
                 let value = self
                     .function
@@ -990,7 +986,7 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
 
                 let args = [x, y, z, w]
                     .into_iter()
-                    .map(|value| self.constant(ir::Constant::Number(Number::Float(*value as f64))))
+                    .map(|value| self.constant(ir::Constant::Number(*value as f64)))
                     .collect();
                 let args = self.fixed_pack(args);
                 let results = self.pack();
@@ -1220,7 +1216,7 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
                 self.write_reg(reg, value);
             }
             il::Instr::LoadN { reg, value } => {
-                let value = self.constant(ir::Constant::Number(Number::Float(value as f64)));
+                let value = self.constant(ir::Constant::Number(value as f64));
                 self.write_reg(reg, value);
             }
             il::Instr::LoadK { reg, index } => {
@@ -1315,7 +1311,7 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
             }
             il::Instr::GetTableN { dest, table, index } => {
                 let table = self.read_reg(table);
-                let key = self.constant(ir::Constant::Number(Number::Float(index as f64)));
+                let key = self.constant(ir::Constant::Number(index as f64));
                 let out = self.value();
                 self.emitted.push(ir::Instr::GetTable { out, table, key });
                 self.write_reg(dest, out);
@@ -1339,7 +1335,7 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
             il::Instr::SetTableN { src, table, index } => {
                 let table = self.read_reg(table);
                 let value = self.read_reg(src);
-                let key = self.constant(ir::Constant::Number(Number::Float(index as f64)));
+                let key = self.constant(ir::Constant::Number(index as f64));
                 self.emitted.push(ir::Instr::SetTable { table, key, value });
             }
             il::Instr::SetTable { src, table, key } => {

@@ -861,9 +861,8 @@ impl<'a> Materializer<'a> {
                         items.push(TableItem::List(values));
                     } else {
                         items.extend(values.into_iter().enumerate().map(|(offset, value)| {
-                            let key = Expr::Constant(fir::Constant::Number(fir::Number::Float(
-                                *base as f64 + offset as f64,
-                            )));
+                            let key =
+                                Expr::Constant(fir::Constant::Number(*base as f64 + offset as f64));
                             TableItem::Index(key, value)
                         }));
                     }
