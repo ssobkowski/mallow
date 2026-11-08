@@ -51,8 +51,18 @@ impl AstPrinter {
     }
 
     fn walk_block(&mut self, block: &Block) {
-        for stmt in block.stmts() {
+        let stmts = &block.stmts;
+        for (i, stmt) in stmts.iter().enumerate() {
             self.walk_stmt(stmt);
+            if !matches!(stmt, Stmt::Comment { .. }) {
+                let next = stmts[i + 1..]
+                    .iter()
+                    .find(|s| !matches!(s, Stmt::Comment { .. }));
+                if next.is_some_and(Stmt::starts_with_paren) {
+                    self.write(";");
+                }
+            }
+            self.newline();
         }
     }
 
@@ -63,12 +73,10 @@ impl AstPrinter {
                 self.write_punctuated(lhs, ", ", |p, lv| p.walk_expr(lv, 0, Side::None));
                 self.write(" = ");
                 self.write_punctuated(rhs, ", ", |p, rv| p.walk_expr(rv, 0, Side::None));
-                self.newline();
             }
             Stmt::Comment { text } => {
                 self.write("-- ");
                 self.write(text);
-                self.newline();
             }
             Stmt::CompoundAssignment { lhs, op, rhs } => {
                 self.walk_expr(lhs, 0, Side::None);
@@ -76,15 +84,12 @@ impl AstPrinter {
                 self.write(op.as_str());
                 self.write(" ");
                 self.walk_expr(rhs, 0, Side::None);
-                self.newline();
             }
             Stmt::Break => {
                 self.write("break");
-                self.newline();
             }
             Stmt::Continue => {
                 self.write("continue");
-                self.newline();
             }
             Stmt::Do { body } => {
                 self.write("do");
@@ -93,12 +98,10 @@ impl AstPrinter {
                 self.walk_block(body);
                 self.indent -= 1;
                 self.write("end");
-                self.newline();
             }
             Stmt::Expression { expr } => {
                 self.write("");
                 self.walk_expr(expr, 0, Side::None);
-                self.newline();
             }
             Stmt::GenericFor { vars, exprs, body } => {
                 self.write("for ");
@@ -111,7 +114,6 @@ impl AstPrinter {
                 self.walk_block(body);
                 self.indent -= 1;
                 self.write("end");
-                self.newline();
             }
             Stmt::If(if_stmt) => {
                 self.walk_if_stmt(if_stmt, true);
@@ -127,7 +129,6 @@ impl AstPrinter {
                 self.walk_block(body);
                 self.indent -= 1;
                 self.write("end");
-                self.newline();
             }
             Stmt::LocalDeclaration { names, values } => {
                 self.write("local ");
@@ -141,7 +142,6 @@ impl AstPrinter {
                         p.walk_expr(value, 0, Side::None)
                     });
                 }
-                self.newline();
             }
             Stmt::NumericFor {
                 var,
@@ -168,7 +168,6 @@ impl AstPrinter {
                 self.walk_block(body);
                 self.indent -= 1;
                 self.write("end");
-                self.newline();
             }
             Stmt::Return { values } => {
                 self.write("return");
@@ -178,7 +177,6 @@ impl AstPrinter {
                         p.walk_expr(value, 0, Side::None)
                     });
                 }
-                self.newline();
             }
             Stmt::While { condition, body } => {
                 self.write("while ");
@@ -189,7 +187,6 @@ impl AstPrinter {
                 self.walk_block(body);
                 self.indent -= 1;
                 self.write("end");
-                self.newline();
             }
             Stmt::RepeatUntil { condition, body } => {
                 self.write("repeat");
@@ -199,7 +196,6 @@ impl AstPrinter {
                 self.indent -= 1;
                 self.write("until ");
                 self.walk_expr(condition, 0, Side::None);
-                self.newline();
             }
         }
     }
@@ -228,7 +224,6 @@ impl AstPrinter {
         }
         if emit_end {
             self.write("end");
-            self.newline();
         }
     }
 
@@ -787,9 +782,10 @@ mod tests {
         AstPrinter, StringStyle, choose_string_style, escape_bytes, escaped_len, long_string_level,
         long_string_text, print,
     };
-    use crate::ast::{Block, Expr, Literal, Stmt, Type, TypePrecedence};
+    use crate::ast::{Block, Expr, Identifier, Literal, Stmt, Type, TypePrecedence, Typed};
     use crate::common::ByteString;
     use crate::operator::{BinOp, UnOp};
+    use indoc::indoc;
 
     fn render_type(ty: &Type) -> String {
         let mut printer = AstPrinter::new();
@@ -1066,5 +1062,28 @@ mod tests {
         let value = ByteString::from("\t".repeat(90));
 
         assert_eq!(choose_string_style(&value), StringStyle::Long { level: 0 });
+    }
+
+    /// Does not print ambiguous '(a)(b)' syntax.
+    #[test]
+    fn does_not_print_ambiguous_syntax() {
+        let block = Block::with_stmts(vec![
+            Stmt::LocalDeclaration {
+                names: vec![Typed::untyped(Identifier::new("x"))],
+                values: vec![Expr::named("f")],
+            },
+            Stmt::Expression {
+                expr: Expr::call(Expr::parenthesized(Expr::named("g")), Vec::new()),
+            },
+        ]);
+
+        // notice the semicolon after `x = f`
+        assert_eq!(
+            print(&block),
+            indoc! {"
+                local x = f;
+                (g)()
+            "}
+        );
     }
 }

@@ -17,6 +17,7 @@ smol_str = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+indoc = { workspace = true }
 mallow-luau-toolchain = { workspace = true }
 
 libtest-mimic = { workspace = true }

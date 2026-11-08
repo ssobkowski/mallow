@@ -207,6 +207,18 @@ pub enum Stmt {
     },
 }
 
+impl Stmt {
+    /// Returns whether the statement begins with a '('
+    pub fn starts_with_paren(&self) -> bool {
+        match self {
+            Stmt::Expression { expr } => expr.starts_with_paren(),
+            Stmt::Assignment { lhs, .. } => lhs.first().is_some_and(Expr::starts_with_paren),
+            Stmt::CompoundAssignment { lhs, .. } => lhs.starts_with_paren(),
+            _ => false,
+        }
+    }
+}
+
 /// An if statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct If {
@@ -358,6 +370,31 @@ impl Expr {
             func: Box::new(func),
             args,
         }
+    }
+
+    /// Returns whether this expression begins with '('
+    pub fn starts_with_paren(&self) -> bool {
+        match self {
+            Expr::Parenthesized(_) => true,
+            Expr::FunctionCall { func: base, .. }
+            | Expr::MethodCall { object: base, .. }
+            | Expr::Index { base, .. }
+            | Expr::Field { base, .. } => base.needs_parens_as_prefix() || base.starts_with_paren(),
+            _ => false,
+        }
+    }
+
+    /// Returns whether this expression needs parentheses as prefix.
+    pub fn needs_parens_as_prefix(&self) -> bool {
+        !matches!(
+            self,
+            Expr::Named(_)
+                | Expr::Parenthesized(_)
+                | Expr::FunctionCall { .. }
+                | Expr::MethodCall { .. }
+                | Expr::Index { .. }
+                | Expr::Field { .. }
+        )
     }
 }
 
