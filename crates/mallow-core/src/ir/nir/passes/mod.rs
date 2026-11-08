@@ -9,6 +9,7 @@ mod inline;
 mod interpolate;
 mod jumps;
 mod normalize;
+mod repeat_until;
 
 use id_arena::Arena;
 
@@ -32,6 +33,7 @@ pub(crate) fn run(unit: &mut Unit<Function>) -> bool {
             round_changed |= fold_assignments::run(function);
             round_changed |= dead_initializers::run(function);
             round_changed |= jumps::run(function);
+            round_changed |= repeat_until::run(function);
             round_changed |= fold_shapes::run(function);
             round_changed |= interpolate::run(function);
         }
