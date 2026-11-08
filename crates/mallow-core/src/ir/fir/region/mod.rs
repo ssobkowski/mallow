@@ -1,6 +1,6 @@
 //! Control-flow structuring.
 //!
-//! Recovers source-level control flow (`if`, `while`, `repeat`, `for`,
+//! Recovers source-level control flow (`if`, `while`, `for`,
 //! `break`, `continue`, `return`) from the [control-flow graph](ControlFlowGraph)
 //! of one function. The result is a [`Shape`] tree. Its inner nodes are
 //! sequences, conditionals and loops. Its leaves are flat, linear blocks and
@@ -63,18 +63,10 @@
 //! make their discovery very explicit and easy. Specific single block post test loops _can_ have
 //! headers that are also the latches.
 //!
-//! A `repeat` loop needs care, because Luau rejects some of them that read correctly.
-//! The `until` condition can see the locals of the body, so the compiler refuses a loop
-//! where a `continue` jumps over a local that the condition uses:
-//!
-//! ```luau
-//! repeat
-//!     if exits() then continue end
-//!     local x = 3
-//! until x <= 3
-//! -- CompileError: Local x used in the repeat..until condition is undefined
-//! -- because continue statement on line 2 jumps over it
-//! ```
+//! This architecture deliberately doesn't explicitly recognize an infinite post-test loop
+//! as a `repeat until`. It's quite hard to do up front, causes issues and requires very careful
+//! handling. Nonetheless, mallow still emits `repeat until` loops by transforming valid loops
+//! in a NIR pass.
 //!
 //! A `for` loop is post-test in the shape of its graph, because its latch tests the
 //! condition and every `continue` jumps there. Its body can still run zero times, because
@@ -83,8 +75,8 @@
 //! always breaks or returns never reaches the latch, so the loop has no backedge at all.
 //! The prep block is what makes it a loop.
 //!
-//! Both pre and post-test loops can be emitted as infinite loops with an explicit break
-//! as a fallback:
+//! A pre-test loop whose guard does not fit, and every post-test loop other than a `for`
+//! loop, is emitted as an infinite loop with an explicit break:
 //!
 //! ```luau
 //! -- Pre-test loop
@@ -176,7 +168,7 @@
 //! - A conditional opens one scope per branch. A branch owns the blocks it
 //!   reaches before it meets the follow of the conditional, an exit of the
 //!   enclosing scope, or a boundary of the current loop. Those boundaries are the
-//!   continue point, the lexical exit and the `until` latch.
+//!   continue point and the lexical exit.
 //!
 //! When a nested scope is done, the enclosing scope goes on at the block after
 //! it. That is the lexical exit of a loop, or the follow of a conditional. A loop
@@ -238,16 +230,16 @@
 //! ## Loops
 //!
 //! - **Header**: the target of every backedge of the loop
-//! - **Latch**: the source of a backedge. A `repeat` loop has exactly one
+//! - **Latch**: the source of a backedge. A post-test loop has exactly one
 //!   latch, and a `while` loop has at least one. A `for` loop has one, or none
 //!   when its body always breaks or returns.
 //! - **Guard**: the [decision](#conditions) at the header of a pre-test
 //!   loop. It enters the body or leaves the loop.
 //! - **Prep block**: the block just before a `for` loop that sets up variables
 //!   for the loop itself.
-//! - **Continue point**: the block that a `continue` jumps to. For pre-test loops
-//!   it is the header and for post-test loops it is the latch. A `for` loop
-//!   with no latch has none.
+//! - **Continue point**: the block that a `continue` jumps to. For `while` and
+//!   infinite loops it is the header and for `for` loops it is the latch. A
+//!   `for` loop with no latch has none.
 //! - **Implicit continue**: the jump at the end of the body.
 //! - **Natural body**: a set of blocks reachable by walking from each latch
 //!   up to the header.
@@ -378,13 +370,6 @@ pub(crate) enum Shape {
         /// Lexical loop body.
         body: Box<Shape>,
     },
-    /// Executes a post-test loop.
-    RepeatUntil {
-        /// Loop termination condition.
-        condition: Predicate,
-        /// Lexical loop body.
-        body: Box<Shape>,
-    },
     /// Executes a numeric `for` loop.
     NumericFor {
         /// Value produced for the loop variable.
@@ -465,25 +450,14 @@ impl Scope<'_> {
         self.blocks.contains(block) && !self.exits.contains(block)
     }
 
-    /// Returns the latch whose test is the `until` condition of the current loop.
-    ///
-    /// The latch's statements belong to the body, but its conditional jump is
-    /// expressed by the loop syntax, so structuring stops after the latch.
-    fn until_latch(&self) -> Option<usize> {
-        self.current_loop.and_then(Loop::until_latch)
-    }
-
     /// Returns the blocks where a branch of a conditional in this scope stops.
     ///
-    /// These are the scope exits, the conditional's `follow`, the `until`
-    /// latch, and the continue point and lexical exit of the current loop.
+    /// These are the scope exits, the conditional's `follow`, and the
+    /// continue point and lexical exit of the current loop.
     fn branch_exits(&self, follow: Option<usize>) -> IndexSet<usize> {
         let mut branch_exits = self.exits.clone();
         if let Some(follow) = follow {
             branch_exits.insert(follow);
-        }
-        if let Some(block) = self.until_latch() {
-            branch_exits.insert(block);
         }
         if let Some(lp) = self.current_loop {
             // Tails other than the continue point stay inside the branch.
@@ -501,13 +475,12 @@ impl Scope<'_> {
     /// Returns whether a decision in this scope may use up `block`.
     ///
     /// The block must belong to this scope and have no other role in it. A
-    /// scope exit, the fallthrough, the `until` latch, and the continue point and
-    /// break paths of the current loop all stay out.
+    /// scope exit, the fallthrough, and the continue point and break paths of
+    /// the current loop all stay out.
     fn can_merge(&self, block: usize) -> bool {
         self.blocks.contains(block)
             && !self.exits.contains(block)
             && self.fallthrough != Some(block)
-            && self.until_latch() != Some(block)
             && self.current_loop.is_none_or(|lp| {
                 lp.continue_point() != Some(block) && !lp.break_paths.contains(block)
             })
@@ -516,14 +489,14 @@ impl Scope<'_> {
     /// Returns whether `node` can be the follow of a conditional in this scope.
     ///
     /// A follow candidate is a tail or break path of the current loop, or a
-    /// block this scope owns that is either the `until` latch or not a branch exit.
+    /// block this scope owns that is not a branch exit.
     fn is_follow_candidate(&self, node: usize, branch_exits: &IndexSet<usize>) -> bool {
         let is_loop_payload = self
             .current_loop
             .is_some_and(|lp| lp.tails.contains(node) || lp.break_paths.contains(node));
 
         (self.blocks.contains(node) || is_loop_payload)
-            && (!branch_exits.contains(node) || self.until_latch() == Some(node) || is_loop_payload)
+            && (!branch_exits.contains(node) || is_loop_payload)
     }
 }
 
@@ -691,12 +664,6 @@ impl<'f, 'd> Structurer<'f, 'd> {
         while scope.owns(current) && visited.insert(current) {
             trace.line(1, format_args!("visit block {}", current));
 
-            if scope.until_latch() == Some(current) {
-                trace.line(2, format_args!("block is an `until` latch"));
-                shapes.push(Shape::Block { block: current });
-                break;
-            }
-
             if let Some(lp) = self.recognize_loop(current, scope) {
                 let next = lp.lexical_exit;
                 trace.line(
@@ -855,10 +822,6 @@ impl<'f, 'd> Structurer<'f, 'd> {
         Ok(match &lp.kind {
             LoopKind::While { guard } => Shape::While {
                 condition: guard.predicate.clone(),
-                body,
-            },
-            LoopKind::RepeatUntil { condition, .. } => Shape::RepeatUntil {
-                condition: condition.clone(),
                 body,
             },
             LoopKind::NumericFor {
@@ -1073,7 +1036,6 @@ impl<'f, 'd> Structurer<'f, 'd> {
 
         let owned_boundary_entry = |entry: usize| {
             Some(entry) != conditional.follow
-                && scope.until_latch() != Some(entry)
                 && scope.fallthrough != Some(entry)
                 && scope
                     .current_loop

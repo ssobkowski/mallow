@@ -15,10 +15,10 @@
 //!
 //! Every other backedge adds its latch and the blocks of its cycle to the
 //! [`NaturalLoop`] of its header. Two such backedges to the same header give
-//! one loop, so directly nested `repeat` loops that share a header become a
+//! one loop, so directly nested post-test loops that share a header become a
 //! single loop. See [`natural_loops`].
 //!
-//! A `for` body can start with a `repeat` or `while` loop. Both loops then
+//! A `for` body can start with another loop. Both loops then
 //! share a header, and the `for` loop is the outer one. [`Loops::at`] returns
 //! the loops of one header from the outermost to the innermost.
 //!
@@ -32,14 +32,13 @@
 //! than one [`LoopKind`], so the checks run in a fixed order and the first
 //! match wins:
 //!
-//! 1. **`repeat`**: the single latch branches back to the header on one side
-//!    and leaves the loop on the other, and
-//!    [`Classifier::can_represent_as_repeat_until`] accepts the loop. The
-//!    latch's test becomes the `until` condition.
-//! 2. **`while`**: the header is condition-only, and its [`Decision`] enters
+//! 1. **`while`**: the header is condition-only, and its [`Decision`] enters
 //!    the body on one side and leaves the loop on the other. That decision is
-//!    the guard. See [`Classifier::guard`].
-//! 3. **Infinite**: every loop that fits none of the kinds above.
+//!    the guard, and its exit leaves the body closed. See
+//!    [`Classifier::guard`] and [`Classifier::is_closed`].
+//! 2. **Infinite**: every loop that fits no other kind. A post-test loop is
+//!    an infinite loop whose latch ends in `if condition then break end`.
+//!    `nir::passes::repeat_until` turns it into a `repeat` loop.
 //!
 //! The kind fixes the rest of the loop:
 //!
@@ -53,7 +52,7 @@
 use std::cmp::Reverse;
 
 use super::decision::{Decision, Reducer};
-use super::{Predicate, RegionGraph, single_target};
+use super::{RegionGraph, single_target};
 use crate::collections::{IndexMap, IndexSet};
 use crate::ir::fir::folding::Folding;
 use crate::ir::fir::{BlockExit, ValueId};
@@ -142,29 +141,21 @@ impl Loop {
 
     /// Returns the block that a `continue` jumps to.
     ///
-    /// This is the header of a pre-test loop and the latch of a post-test loop.
-    /// A `for` loop whose body never reaches its latch has none, because
-    /// every `continue` would reach the latch.
+    /// This is the header of a `while` or infinite loop and the latch of a
+    /// `for` loop. A `for` loop whose body never reaches its latch has none,
+    /// because every `continue` would reach the latch.
     pub(super) fn continue_point(&self) -> Option<usize> {
         match self.kind {
             LoopKind::While { .. } | LoopKind::Infinite => Some(self.header()),
-            LoopKind::RepeatUntil { .. }
-            | LoopKind::NumericFor { .. }
-            | LoopKind::GenericFor { .. } => self.natural.single_latch(),
+            LoopKind::NumericFor { .. } | LoopKind::GenericFor { .. } => {
+                self.natural.single_latch()
+            }
         }
     }
 
     /// Returns whether an edge to `target` is a `continue`.
     pub(super) fn is_continue(&self, target: usize) -> bool {
         self.continue_point() == Some(target)
-    }
-
-    /// Returns the latch whose test is the `until` condition, for `repeat` loops.
-    pub(super) fn until_latch(&self) -> Option<usize> {
-        match self.kind {
-            LoopKind::RepeatUntil { .. } => self.natural.single_latch(),
-            _ => None,
-        }
     }
 }
 
@@ -177,8 +168,6 @@ pub(super) enum LoopKind {
         /// block and its else target is the loop exit.
         guard: Decision,
     },
-    /// `repeat ... until condition`: the single latch tests the condition.
-    RepeatUntil { condition: Predicate },
     /// `for variable = start, end, step do`
     NumericFor {
         variable: ValueId,
@@ -348,7 +337,7 @@ fn for_loops(
 /// Finds every natural loop from the backedges of the graph, keyed by header.
 ///
 /// All backedges to one header form a single loop, so loops that share a
-/// header, such as directly nested `repeat` loops, are merged into one. The
+/// header, such as directly nested post-test loops, are merged into one. The
 /// backedge of a `for` loop belongs to [`for_loops`] and is skipped here.
 ///
 /// The loops of a reducible graph are either disjoint or nested, so the
@@ -440,7 +429,6 @@ impl Classifier<'_> {
             );
             trace.line(1, format_args!("tails = {:?}", lp.tails));
             trace.line(1, format_args!("body_entry = {}", lp.body_entry()));
-            trace.line(1, format_args!("until_latch = {:?}", lp.until_latch()));
         });
 
         lp
@@ -492,20 +480,11 @@ impl Classifier<'_> {
     /// Returns the block that runs right after the loop, if there is one.
     ///
     /// - For `NumericFor` and `GenericFor` it is the exit of the prep block.
-    /// - For `RepeatUntil` it is the non-header successor of the single latch.
     /// - For `While` it is the else target of the guard.
     /// - For `Infinite` it is the block from [`Classifier::infinite_exit`].
     fn lexical_exit(&self, natural: &NaturalLoop, kind: &LoopKind) -> Option<usize> {
         match kind {
             LoopKind::NumericFor { exit, .. } | LoopKind::GenericFor { exit, .. } => Some(*exit),
-            LoopKind::RepeatUntil { .. } => {
-                let latch = natural
-                    .single_latch()
-                    .expect("`repeat` loops have a single latch");
-                self.graph
-                    .successors(latch)
-                    .find(|target| *target != natural.header)
-            }
             LoopKind::While { guard } => Some(guard.else_target),
             LoopKind::Infinite => self.infinite_exit(natural),
         }
@@ -515,9 +494,8 @@ impl Classifier<'_> {
     ///
     /// A tail ends an iteration and still holds body statements, so it is
     /// emitted as part of the body. The tails of a `while` or infinite loop
-    /// are its latches other than the header. A `repeat` loop has none,
-    /// because its latch is the `until` latch. A `for` loop has none either,
-    /// because its latch holds only the loop instruction.
+    /// are its latches other than the header. A `for` loop has none, because
+    /// its latch holds only the loop instruction.
     fn tails(&self, natural: &NaturalLoop, kind: &LoopKind) -> IndexSet<usize> {
         match kind {
             LoopKind::While { .. } | LoopKind::Infinite => natural
@@ -534,7 +512,6 @@ impl Classifier<'_> {
                 );
                 IndexSet::default()
             }
-            LoopKind::RepeatUntil { .. } => IndexSet::default(),
         }
     }
 
@@ -544,39 +521,9 @@ impl Classifier<'_> {
         let trace = self.diagnostics.at(LogLevel::Trace, LogTarget::Region);
         trace.line(0, format_args!("loop_kind: natural = {:?}", natural));
 
-        // If the latch condition has one edge back to the header and one edge out,
-        // this is a post-test loop. The latch owns the condition.
-        if let Some(latch) = natural.single_latch()
-            && let BlockExit::Branch {
-                condition,
-                then_edge,
-                else_edge,
-            } = &self.graph[latch].exit
-            && (then_edge.target == natural.header) ^ (else_edge.target == natural.header)
+        if let Some(guard) = self.guard(natural)
+            && self.is_closed(natural, guard.else_target)
         {
-            let condition = Predicate::Value {
-                value: *condition,
-                block: latch,
-            };
-            let condition = if then_edge.target == natural.header {
-                condition.invert()
-            } else {
-                condition
-            };
-
-            let loop_exit = if then_edge.target == natural.header {
-                else_edge.target
-            } else {
-                then_edge.target
-            };
-
-            if self.can_represent_as_repeat_until(natural, loop_exit) {
-                trace.line(1, format_args!("kind = RepeatUntil({})", condition));
-                return LoopKind::RepeatUntil { condition };
-            }
-        }
-
-        if let Some(guard) = self.guard(natural) {
             trace.line(1, format_args!("kind = While({})", guard.predicate));
             return LoopKind::While { guard };
         }
@@ -618,35 +565,15 @@ impl Classifier<'_> {
         }
     }
 
-    /// Returns whether the loop can be represented as a `repeat until` loop.
-    ///
-    /// `loop_exit` is the target of the latch that leaves the loop. The loop
-    /// can be a `repeat` loop when all of these hold:
-    /// 1. It has exactly one latch.
-    /// 2. Every successor of the header lies in the natural body. A header
-    ///    that is also the latch skips this check, because its exit is the
-    ///    `until` test itself.
-    /// 3. It has exactly one natural exit, or `loop_exit` holds no
-    ///    instructions.
-    fn can_represent_as_repeat_until(&self, natural: &NaturalLoop, loop_exit: usize) -> bool {
-        let Some(latch) = natural.single_latch() else {
-            return false;
-        };
-
-        if natural.header != latch
-            && self
-                .graph
-                .successors(natural.header)
-                .any(|target| !natural.body.contains(target))
-        {
-            return false;
-        }
-
-        if natural.exits.len() == 1 {
-            return true;
-        }
-
-        self.graph[loop_exit].instrs.is_empty()
+    /// Returns whether the lexical body of the loop is closed under `exit`.
+    /// The body is closed when every edge out of it goes to `exit` or to the
+    /// virtual exit. Only then can every `break` of the loop jump to `exit`.
+    fn is_closed(&self, natural: &NaturalLoop, exit: usize) -> bool {
+        let virtual_exit = self.graph.exit();
+        let body = self.lexical_body(natural, Some(exit));
+        body.iter()
+            .flat_map(|block| self.graph.successors(block))
+            .all(|target| target == exit || target == virtual_exit || body.contains(target))
     }
 
     /// Returns the block that a `break` of an infinite loop jumps to, if the
@@ -660,12 +587,11 @@ impl Classifier<'_> {
     /// that outer loop, which comes before the body.
     ///
     /// The exit is one of these blocks that the natural exits reach and that
-    /// leaves the lexical body closed. The body is closed when every edge out
-    /// of it goes to the exit or to the virtual exit. Among those blocks the
-    /// exit is the one that post-dominates the most natural exits, because
-    /// every `break` and the end of the loop jump to it. When several blocks
-    /// tie, the exit is the nearest one, which lies deepest in the
-    /// post-dominator tree. The layout settles any tie after that. When no
+    /// leaves the lexical body closed (see [`Classifier::is_closed`]). Among
+    /// those blocks the exit is the one that post-dominates the most natural
+    /// exits, because every `break` and the end of the loop jump to it. When
+    /// several blocks tie, the exit is the nearest one, which lies deepest in
+    /// the post-dominator tree. The layout settles any tie after that. When no
     /// block qualifies, every way out of the loop is a `return`.
     fn infinite_exit(&self, natural: &NaturalLoop) -> Option<usize> {
         let virtual_exit = self.graph.exit();
@@ -696,12 +622,9 @@ impl Classifier<'_> {
             let depth = std::iter::successors(Some(block), |&node| self.ipdoms.idom(node)).count();
             (Reverse(reached_by), Reverse(depth), block)
         });
-        candidates.into_iter().find(|&exit| {
-            let body = self.lexical_body(natural, Some(exit));
-            body.iter()
-                .flat_map(|block| self.graph.successors(block))
-                .all(|target| target == exit || target == virtual_exit || body.contains(target))
-        })
+        candidates
+            .into_iter()
+            .find(|&exit| self.is_closed(natural, exit))
     }
 }
 

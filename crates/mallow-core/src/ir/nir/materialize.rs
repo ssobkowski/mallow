@@ -239,7 +239,7 @@ fn collect_emitted_blocks(shape: &Shape, blocks: &mut IndexSet<usize>) {
                 collect_emitted_blocks(else_branch, blocks);
             }
         }
-        Shape::While { condition, body } | Shape::RepeatUntil { condition, body } => {
+        Shape::While { condition, body } => {
             collect_predicate_blocks(condition, blocks);
             collect_emitted_blocks(body, blocks);
         }
@@ -287,7 +287,6 @@ fn collect_statement_blocks(shape: &Shape, blocks: &mut IndexSet<usize>) {
             }
         }
         Shape::While { body, .. }
-        | Shape::RepeatUntil { body, .. }
         | Shape::NumericFor { body, .. }
         | Shape::GenericFor { body, .. } => collect_statement_blocks(body, blocks),
         Shape::Continue | Shape::Break | Shape::Return { .. } => {}
@@ -599,13 +598,6 @@ impl<'a> Materializer<'a> {
             Shape::While { condition, body } => self.with_predicate_declarations(
                 &condition,
                 Region::While {
-                    condition: self.predicate(condition.clone())?,
-                    body: Box::new(self.region(*body)?),
-                },
-            )?,
-            Shape::RepeatUntil { condition, body } => self.with_predicate_declarations(
-                &condition,
-                Region::RepeatUntil {
                     condition: self.predicate(condition.clone())?,
                     body: Box::new(self.region(*body)?),
                 },
