@@ -171,16 +171,16 @@
 //! Nested scopes come from loops and conditionals:
 //!
 //! - A loop opens one scope for its body. The body scope owns the lexical body
-//!   and stops at the lexical exits. The body of a `while` loop also stops at the
+//!   and stops at the lexical exit. The body of a `while` loop also stops at the
 //!   header, because a jump back to the guard ends the iteration.
 //! - A conditional opens one scope per branch. A branch owns the blocks it
 //!   reaches before it meets the follow of the conditional, an exit of the
 //!   enclosing scope, or a boundary of the current loop. Those boundaries are the
-//!   continue point, the lexical exits and the `until` latch.
+//!   continue point, the lexical exit and the `until` latch.
 //!
 //! When a nested scope is done, the enclosing scope goes on at the block after
 //! it. That is the lexical exit of a loop, or the follow of a conditional. A loop
-//! with several lexical exits, or a conditional with no follow, ends the
+//! that only ends through `return`, or a conditional with no follow, ends the
 //! enclosing scope.
 //!
 //! # Follows
@@ -476,7 +476,7 @@ impl Scope<'_> {
     /// Returns the blocks where a branch of a conditional in this scope stops.
     ///
     /// These are the scope exits, the conditional's `follow`, the `until`
-    /// latch, and the continue point and lexical exits of the current loop.
+    /// latch, and the continue point and lexical exit of the current loop.
     fn branch_exits(&self, follow: Option<usize>) -> IndexSet<usize> {
         let mut branch_exits = self.exits.clone();
         if let Some(follow) = follow {
@@ -492,7 +492,7 @@ impl Scope<'_> {
             // the continue point and a tail, and the branch still owns it as
             // loop payload (see `is_follow_candidate`).
             branch_exits.extend(lp.continue_point());
-            branch_exits.extend(lp.lexical_exits.iter());
+            branch_exits.extend(lp.lexical_exit);
         }
 
         branch_exits
@@ -698,7 +698,7 @@ impl<'f, 'd> Structurer<'f, 'd> {
             }
 
             if let Some(lp) = self.recognize_loop(current, scope) {
-                let next = single_target(&lp.lexical_exits);
+                let next = lp.lexical_exit;
                 trace.line(
                     2,
                     format_args!("recognized loop {:?}, next = {:?}", lp.header(), next),
@@ -801,7 +801,7 @@ impl<'f, 'd> Structurer<'f, 'd> {
             if lp.is_continue(target) {
                 return Some(Shape::Continue);
             }
-            if lp.lexical_exits.contains(target) {
+            if lp.lexical_exit == Some(target) {
                 return Some(Shape::Break);
             }
         }
@@ -837,7 +837,7 @@ impl<'f, 'd> Structurer<'f, 'd> {
     ///
     /// See: [`Structurer::recognize_loop`]
     fn structure_loop(&self, lp: &Loop) -> Result<Shape> {
-        let mut exits = lp.lexical_exits.clone();
+        let mut exits: IndexSet<_> = lp.lexical_exit.into_iter().collect();
         if matches!(lp.kind, LoopKind::While { .. }) {
             // The guard is not part of the body, so jumping back to it ends
             // the body and starts the next iteration.

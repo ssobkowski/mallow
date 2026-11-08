@@ -43,12 +43,14 @@
 //!
 //! The kind fixes the rest of the loop:
 //!
-//! - The lexical exits. See [`Classifier::lexical_exits`].
+//! - The lexical exit. See [`Classifier::lexical_exit`].
 //! - The lexical body. It grows from the natural body along every edge until
-//!   it reaches a lexical exit. The guard of a `while` loop is then taken out
-//!   of it. See [`Classifier::lexical_body`].
-//! - The break paths. These are the natural exits that are not lexical exits.
+//!   it reaches the lexical exit or a block of an enclosing loop. The guard of
+//!   a `while` loop is then taken out of it. See [`Classifier::lexical_body`].
+//! - The break paths. These are the natural exits other than the lexical exit.
 //! - The tails. See [`Classifier::tails`].
+
+use std::cmp::Reverse;
 
 use super::decision::{Decision, Reducer};
 use super::{Predicate, RegionGraph, single_target};
@@ -108,13 +110,14 @@ pub(super) struct Loop {
     /// Which source loop it is, and where its condition lives.
     pub(super) kind: LoopKind,
     /// Blocks emitted inside the loop: the natural body and every block
-    /// reachable from it without crossing a lexical exit, minus the guard of
-    /// a `while` loop.
+    /// reachable from it without crossing the lexical exit, minus the guard
+    /// of a `while` loop.
     pub(super) lexical_body: IndexSet<usize>,
-    /// Where the source loop ends.
-    pub(super) lexical_exits: IndexSet<usize>,
-    /// Natural exits that are not lexical exits. They are emitted inside the
-    /// loop, followed by a `break`.
+    /// The block that runs right after the loop, which is where a `break`
+    /// jumps. An infinite loop that only ends through `return` has none.
+    pub(super) lexical_exit: Option<usize>,
+    /// Natural exits other than the lexical exit. They are emitted inside the
+    /// loop, followed by a `break` or a `return`.
     pub(super) break_paths: IndexSet<usize>,
     /// Blocks that end an iteration and still hold body statements.
     ///
@@ -222,6 +225,7 @@ impl Loops {
 
         let classifier = Classifier {
             graph,
+            idoms: &idoms,
             ipdoms,
             folding,
             diagnostics,
@@ -391,6 +395,7 @@ fn is_for_latch(exit: &BlockExit, header: usize) -> bool {
 /// Read-only view over the analyses that loop classification needs.
 struct Classifier<'a> {
     graph: &'a RegionGraph<'a>,
+    idoms: &'a DominatorTree<usize>,
     ipdoms: &'a DominatorTree<usize>,
     folding: &'a Folding,
     diagnostics: &'a Diagnostics,
@@ -401,8 +406,8 @@ struct Classifier<'a> {
 impl Classifier<'_> {
     /// Works out what the source syntax of a loop covers.
     fn classify(&self, natural: NaturalLoop, kind: LoopKind) -> Loop {
-        let lexical_exits = self.lexical_exits(&natural, &kind);
-        let mut lexical_body = self.lexical_body(&natural, &lexical_exits);
+        let lexical_exit = self.lexical_exit(&natural, &kind);
+        let mut lexical_body = self.lexical_body(&natural, lexical_exit);
         if let LoopKind::While { guard } = &kind {
             for block in &guard.blocks {
                 lexical_body.remove(block);
@@ -410,12 +415,16 @@ impl Classifier<'_> {
         }
 
         let lp = Loop {
-            break_paths: natural.exits.difference(&lexical_exits),
+            break_paths: natural
+                .exits
+                .iter()
+                .filter(|exit| lexical_exit != Some(*exit))
+                .collect(),
             tails: self.tails(&natural, &kind),
             natural,
             kind,
             lexical_body,
-            lexical_exits,
+            lexical_exit,
         };
 
         let trace = self.diagnostics.at(LogLevel::Trace, LogTarget::Region);
@@ -423,7 +432,7 @@ impl Classifier<'_> {
             trace.line(1, format_args!("header = {}", lp.header()));
             trace.line(1, format_args!("natural_body = {:?}", lp.natural.body));
             trace.line(1, format_args!("lexical_body = {:?}", lp.lexical_body));
-            trace.line(1, format_args!("lexical_exits = {:?}", lp.lexical_exits));
+            trace.line(1, format_args!("lexical_exit = {:?}", lp.lexical_exit));
             trace.line(1, format_args!("break_paths = {:?}", lp.break_paths));
             trace.line(
                 1,
@@ -437,17 +446,29 @@ impl Classifier<'_> {
         lp
     }
 
-    /// Returns the lexical loop body, given the lexical exits.
+    /// Returns the lexical loop body, given the lexical exit.
     ///
     /// The _natural_ body (from [`natural_loop_body`]) proves the cycle exists.
     /// The _lexical_ body is what the source loop actually owns. It starts from
     /// the natural body and expands to include any block reachable from inside
-    /// without crossing a lexical exit. This matters when a branch inside the
+    /// without crossing the lexical exit. This matters when a branch inside the
     /// loop jumps forward to a block that is not part of the cycle but still
-    /// executes before the loop exits. The virtual exit holds no code, so it
-    /// is never part of the body.
-    fn lexical_body(&self, natural: &NaturalLoop, exits: &IndexSet<usize>) -> IndexSet<usize> {
+    /// executes before the loop exits.
+    ///
+    /// A block outside the natural body that can reach the header again
+    /// without crossing the lexical exit belongs to an enclosing loop, so it
+    /// is never part of the body. The virtual exit holds no code, so it is
+    /// never part of the body either.
+    fn lexical_body(&self, natural: &NaturalLoop, exit: Option<usize>) -> IndexSet<usize> {
         let virtual_exit = self.graph.exit();
+        let mut reaches_header = IndexSet::default();
+        let mut stack = vec![natural.header];
+        while let Some(node) = stack.pop() {
+            if exit != Some(node) && reaches_header.insert(node) {
+                stack.extend(self.graph.predecessors(node));
+            }
+        }
+
         let mut body = natural.body.clone();
         let mut stack: Vec<_> = body
             .iter()
@@ -455,7 +476,11 @@ impl Classifier<'_> {
             .collect();
 
         while let Some(node) = stack.pop() {
-            if node == virtual_exit || exits.contains(node) || !body.insert(node) {
+            if node == virtual_exit
+                || exit == Some(node)
+                || reaches_header.contains(node)
+                || !body.insert(node)
+            {
                 continue;
             }
             stack.extend(self.graph.successors(node));
@@ -464,33 +489,25 @@ impl Classifier<'_> {
         body
     }
 
-    /// Returns the canonical exit targets for a loop kind.
+    /// Returns the block that runs right after the loop, if there is one.
     ///
-    /// These are the first blocks _outside_ the loop that post-loop code lands on.
     /// - For `NumericFor` and `GenericFor` it is the exit of the prep block.
     /// - For `RepeatUntil` it is the non-header successor of the single latch.
     /// - For `While` it is the else target of the guard.
-    /// - For `Infinite`, it is the common post-dominator of all natural exits if one
-    ///   exists, otherwise all natural exits.
-    fn lexical_exits(&self, natural: &NaturalLoop, kind: &LoopKind) -> IndexSet<usize> {
+    /// - For `Infinite` it is the block from [`Classifier::infinite_exit`].
+    fn lexical_exit(&self, natural: &NaturalLoop, kind: &LoopKind) -> Option<usize> {
         match kind {
-            LoopKind::NumericFor { exit, .. } | LoopKind::GenericFor { exit, .. } => {
-                [*exit].into_iter().collect()
-            }
+            LoopKind::NumericFor { exit, .. } | LoopKind::GenericFor { exit, .. } => Some(*exit),
             LoopKind::RepeatUntil { .. } => {
                 let latch = natural
                     .single_latch()
                     .expect("`repeat` loops have a single latch");
                 self.graph
                     .successors(latch)
-                    .filter(|target| *target != natural.header)
-                    .collect()
+                    .find(|target| *target != natural.header)
             }
-            LoopKind::While { guard } => [guard.else_target].into_iter().collect(),
-            LoopKind::Infinite => self.common_loop_follow(natural).map_or_else(
-                || natural.exits.clone(),
-                |follow| [follow].into_iter().collect(),
-            ),
+            LoopKind::While { guard } => Some(guard.else_target),
+            LoopKind::Infinite => self.infinite_exit(natural),
         }
     }
 
@@ -632,44 +649,59 @@ impl Classifier<'_> {
         self.graph[loop_exit].instrs.is_empty()
     }
 
-    /// Returns the one block where every natural exit of the loop leads, if
-    /// there is one.
+    /// Returns the block that a `break` of an infinite loop jumps to, if the
+    /// loop has one.
     ///
-    /// An infinite loop has no condition that names its exit, so this block
-    /// becomes its lexical exit. The three numbered checks below run in order.
-    fn common_loop_follow(&self, natural: &NaturalLoop) -> Option<usize> {
-        // 1. The immediate post-dominator of the header, if it lies outside
-        // the loop.
-        if let Some(follow) = self.ipdoms.idom(natural.header)
-            && !natural.body.contains(follow)
-        {
-            return Some(follow);
-        }
+    /// An infinite loop has no condition that names its exit, so the layout
+    /// decides. Luau emits the code that follows a loop right after the loop
+    /// body. A `return` inside the body, and any statements before a `break`,
+    /// lie within the body. When the loop is the last statement in the body
+    /// of a `while` or infinite loop, a `break` jumps back to the header of
+    /// that outer loop, which comes before the body.
+    ///
+    /// The exit is one of these blocks that the natural exits reach and that
+    /// leaves the lexical body closed. The body is closed when every edge out
+    /// of it goes to the exit or to the virtual exit. Among those blocks the
+    /// exit is the one that post-dominates the most natural exits, because
+    /// every `break` and the end of the loop jump to it. When several blocks
+    /// tie, the exit is the nearest one, which lies deepest in the
+    /// post-dominator tree. The layout settles any tie after that. When no
+    /// block qualifies, every way out of the loop is a `return`.
+    fn infinite_exit(&self, natural: &NaturalLoop) -> Option<usize> {
+        let virtual_exit = self.graph.exit();
+        let last = natural.body.iter().max()?;
 
-        // 2. The nearest block that post-dominates every exit, if it is one
-        // of the exits itself.
-        if let Some(common) = self.ipdoms.lowest_common_dominator(natural.exits.iter())
-            && natural.exits.contains(common)
-        {
-            return Some(common);
-        }
-
-        // 3. The one block outside the loop that every exit jumps to.
-        let mut follow = None;
-        for exit in &natural.exits {
-            let target = single_target(self.graph.successors(exit))?;
-            if natural.body.contains(target) {
-                return None;
+        let mut reached = IndexSet::default();
+        let mut stack: Vec<_> = natural.exits.iter().collect();
+        while let Some(node) = stack.pop() {
+            if node == virtual_exit || natural.body.contains(node) || !reached.insert(node) {
+                continue;
             }
-
-            match follow {
-                Some(existing) if existing != target => return None,
-                Some(_) => {}
-                None => follow = Some(target),
-            }
+            stack.extend(self.graph.successors(node));
         }
 
-        follow
+        let mut candidates: Vec<_> = reached
+            .into_iter()
+            .filter(|&block| {
+                block > last
+                    || (self.headers.contains(block) && self.idoms.dominates(block, natural.header))
+            })
+            .collect();
+        candidates.sort_unstable_by_key(|&block| {
+            let reached_by = natural
+                .exits
+                .iter()
+                .filter(|&exit| self.ipdoms.dominates(block, exit))
+                .count();
+            let depth = std::iter::successors(Some(block), |&node| self.ipdoms.idom(node)).count();
+            (Reverse(reached_by), Reverse(depth), block)
+        });
+        candidates.into_iter().find(|&exit| {
+            let body = self.lexical_body(natural, Some(exit));
+            body.iter()
+                .flat_map(|block| self.graph.successors(block))
+                .all(|target| target == exit || target == virtual_exit || body.contains(target))
+        })
     }
 }
 
