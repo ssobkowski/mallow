@@ -256,7 +256,7 @@ fn collect_predicate_blocks(predicate: &Predicate, blocks: &mut IndexSet<usize>)
         Predicate::Value { block, .. } => {
             blocks.insert(*block);
         }
-        Predicate::True | Predicate::False => {}
+        Predicate::True => {}
         Predicate::Not(inner) => collect_predicate_blocks(inner, blocks),
         Predicate::And(lhs, rhs) | Predicate::Or(lhs, rhs) => {
             collect_predicate_blocks(lhs, blocks);
@@ -901,7 +901,6 @@ impl<'a> Materializer<'a> {
         Ok(match predicate {
             Predicate::Value { value, .. } => self.value(value)?,
             Predicate::True => Expr::boolean(true),
-            Predicate::False => Expr::boolean(false),
             Predicate::Not(inner) => Expr::not(self.predicate(*inner)?),
             Predicate::And(lhs, rhs) => Expr::and(self.predicate(*lhs)?, self.predicate(*rhs)?),
             Predicate::Or(lhs, rhs) => Expr::or(self.predicate(*lhs)?, self.predicate(*rhs)?),

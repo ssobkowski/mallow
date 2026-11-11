@@ -207,10 +207,8 @@ impl Loops {
         diagnostics: &Diagnostics,
     ) -> Self {
         let idoms = graph.build_idoms();
-        let reachable: IndexSet<_> = graph.reverse_post_order().collect();
-
-        let naturals = natural_loops(graph, &idoms, &reachable);
-        let fors = for_loops(graph, &reachable, &naturals);
+        let naturals = natural_loops(graph, &idoms);
+        let fors = for_loops(graph, &naturals);
 
         let classifier = Classifier {
             graph,
@@ -271,18 +269,17 @@ impl Loops {
 ///
 /// The header is the body target of the prep block. The latch is the
 /// predecessor of the header that ends in the matching loop instruction, if
-/// it is reachable.
+/// there is one.
 ///
 /// A walk back from the latch stops at the header, so it misses the body of
 /// an inner loop that shares the header. The `for` loop is the outer one, so
 /// its body also takes in the natural loop of its header from `naturals`.
 fn for_loops(
     graph: &RegionGraph,
-    reachable: &IndexSet<usize>,
     naturals: &IndexMap<usize, NaturalLoop>,
 ) -> Vec<(NaturalLoop, LoopKind)> {
     let mut loops = Vec::new();
-    for prep in reachable.iter().filter(|&block| block != graph.exit()) {
+    for prep in graph.nodes().filter(|&block| block != graph.exit()) {
         let (header, kind) = match &graph[prep].exit {
             BlockExit::NumericFor {
                 body_edge,
@@ -319,10 +316,10 @@ fn for_loops(
 
         let latch = graph
             .predecessors(header)
-            .find(|&pred| reachable.contains(pred) && is_for_latch(&graph[pred].exit, header));
+            .find(|&pred| is_for_latch(&graph[pred].exit, header));
         let mut body = latch.map_or_else(
             || [header].into_iter().collect(),
-            |latch| natural_loop_body(graph, header, latch, reachable),
+            |latch| natural_loop_body(graph, header, latch),
         );
         if let Some(inner) = naturals.get(header) {
             body.extend(inner.body.iter());
@@ -345,15 +342,11 @@ fn for_loops(
 fn natural_loops(
     graph: &RegionGraph,
     idoms: &DominatorTree<usize>,
-    reachable: &IndexSet<usize>,
 ) -> IndexMap<usize, NaturalLoop> {
     let mut backedges: IndexMap<_, IndexSet<_>> = IndexMap::default();
-    for latch in reachable {
+    for latch in graph.nodes() {
         for header in graph.successors(latch) {
-            if !reachable.contains(header)
-                || !idoms.dominates(header, latch)
-                || is_for_latch(&graph[latch].exit, header)
-            {
+            if !idoms.dominates(header, latch) || is_for_latch(&graph[latch].exit, header) {
                 continue;
             }
             backedges.entry(header).or_default().insert(latch);
@@ -365,7 +358,7 @@ fn natural_loops(
         .map(|(header, latches)| {
             let body = latches
                 .iter()
-                .flat_map(|latch| natural_loop_body(graph, header, latch, reachable))
+                .flat_map(|latch| natural_loop_body(graph, header, latch))
                 .collect();
             (header, NaturalLoop::new(graph, header, latches, body))
         })
@@ -595,7 +588,11 @@ impl Classifier<'_> {
     /// block qualifies, every way out of the loop is a `return`.
     fn infinite_exit(&self, natural: &NaturalLoop) -> Option<usize> {
         let virtual_exit = self.graph.exit();
-        let last = natural.body.iter().max()?;
+        let last = natural
+            .body
+            .iter()
+            .max()
+            .expect("the body holds the header");
 
         let mut reached = IndexSet::default();
         let mut stack: Vec<_> = natural.exits.iter().collect();
@@ -632,27 +629,14 @@ impl Classifier<'_> {
 ///
 /// The body is found by walking predecessors back from `latch` until
 /// `header` is reached.
-fn natural_loop_body(
-    graph: &RegionGraph,
-    header: usize,
-    latch: usize,
-    reachable: &IndexSet<usize>,
-) -> IndexSet<usize> {
+fn natural_loop_body(graph: &RegionGraph, header: usize, latch: usize) -> IndexSet<usize> {
     let mut body = IndexSet::default();
     body.insert(header);
 
     let mut stack = vec![latch];
     while let Some(node) = stack.pop() {
-        if !reachable.contains(node) {
-            continue;
-        }
-
         if body.insert(node) {
-            for pred in graph.predecessors(node) {
-                if reachable.contains(pred) {
-                    stack.push(pred);
-                }
-            }
+            stack.extend(graph.predecessors(node));
         }
     }
 

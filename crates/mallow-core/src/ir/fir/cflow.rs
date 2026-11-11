@@ -36,12 +36,18 @@ fn find_block_entries(instrs: &[DecodedInstr]) -> Result<Vec<usize>> {
     Ok(entries.into_iter().collect())
 }
 
-/// Represents an unlifted block
+/// Represents an unlifted block.
 #[derive(Debug)]
 pub struct RawBlock<'p> {
+    /// The instructions of the block.
     pub(crate) instrs: Cow<'p, [DecodedInstr]>,
+    /// The registers that the exit writes to.
     pub(crate) exit_writes: SmallVec<[u8; 4]>,
+    /// The block's exit.
     pub(crate) exit: RawBlockExit,
+    /// Program counter of the instruction that ends the block, such as a jump
+    /// or a `RETURN`. None for [`RawBlockExit::Fallthrough`].
+    pub(crate) exit_pc: Option<u32>,
 }
 
 /// Represents an unlifted terminating edge in the block.
@@ -175,6 +181,9 @@ pub fn build_raw_from_proto<'p>(proto: &'p Proto) -> Result<Vec<RawBlock<'p>>> {
         };
 
         let exit_instr_idx = end.saturating_sub(1);
+        let exit_pc = last_instr
+            .is_branch_exit()
+            .then(|| proto.instrs[exit_instr_idx].word_pc);
         let exit = match last_instr {
             Instr::Return { base, count } => RawBlockExit::Return { base, count },
             Instr::Jump { .. } | Instr::JumpBack { .. } => {
@@ -391,6 +400,7 @@ pub fn build_raw_from_proto<'p>(proto: &'p Proto) -> Result<Vec<RawBlock<'p>>> {
             instrs: Cow::Borrowed(&proto.instrs[start..body_end]),
             exit_writes,
             exit,
+            exit_pc,
         });
     }
 

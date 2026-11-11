@@ -16,7 +16,7 @@ use crate::common::ByteString;
 use crate::disasm::Chunk;
 use crate::il::{
     self, ChildProtoId, ConstId, Count, DecodedInstr, ImportPath, Proto, ProtoId, ProtoTypeInfo,
-    reg_add, reg_range,
+    StringId, reg_add, reg_range,
 };
 use crate::ir::fir::{Cell, CellId, CellOrigin, ControlFlowGraph, Edge};
 use crate::ir::graph::{GraphView as _, GraphViewMut as _};
@@ -27,29 +27,13 @@ pub const CAPTURE_VAL: u8 = 0;
 pub const CAPTURE_REF: u8 = 1;
 pub const CAPTURE_UPVAL: u8 = 2;
 
-/// A deferred value pack waiting for a variadic consumer.
+/// An open value pack waiting for a variadic consumer.
 #[derive(Debug, Clone, Copy)]
-enum PendingValues {
-    /// Results produced by a call.
-    Call { base: u8, pack: PackId },
-    /// Values read from the current function's variadic arguments.
-    VarArgs { base: u8, pack: PackId },
-}
-
-impl PendingValues {
-    /// Returns the first register represented by this pack.
-    const fn base(self) -> u8 {
-        match self {
-            Self::Call { base, .. } | Self::VarArgs { base, .. } => base,
-        }
-    }
-
-    /// Returns the deferred IR pack.
-    const fn pack(self) -> PackId {
-        match self {
-            Self::Call { pack, .. } | Self::VarArgs { pack, .. } => pack,
-        }
-    }
+struct PendingValues {
+    /// First register the pack fills.
+    base: u8,
+    /// The open pack.
+    pack: PackId,
 }
 
 /// A register value that can be projected from an open pack when needed.
@@ -115,9 +99,7 @@ impl CaptureState {
         let mut conflicts = SmallVec::new();
         for (reg, (this, other)) in self.open.iter_mut().zip(&other.open).enumerate() {
             if this != other {
-                if this.is_some() || other.is_some() {
-                    conflicts.push(reg as u8);
-                }
+                conflicts.push(reg as u8);
                 *this = None;
             }
         }
@@ -238,9 +220,9 @@ impl FunctionCaptures {
                     hoisted.insert((join, reg)),
                     "captured R{reg} still disagrees at bb{join} after hoisting its cell"
                 );
-                let dominator = idoms
-                    .idom(join)
-                    .with_context(|| format!("captured R{reg} disagrees at entry bb{join}"))?;
+
+                // The entry has no predecessors, so every join has an immediate dominator.
+                let dominator = idoms.idom(join).expect("a join is not the entry");
                 block_hoists[dominator].push(reg);
             }
         }
@@ -347,6 +329,21 @@ impl<'c> FunctionLifter<'c> {
         })
     }
 
+    /// Returns the cell of one declared upvalue.
+    fn upvalue(&self, index: u8) -> Result<CellId> {
+        self.upvalues
+            .get(index as usize)
+            .copied()
+            .with_context(|| format!("invalid upvalue {index}"))
+    }
+
+    /// Resolves one string of the chunk.
+    fn string(&self, id: StringId) -> Result<ByteString> {
+        self.chunk
+            .get_string(id)
+            .with_context(|| format!("invalid string id {id:?}"))
+    }
+
     /// Lifts blocks, seals SSA, resolves aliases, and verifies the function.
     fn lift(self, type_info: ProtoTypeInfo) -> Result<Function> {
         let mut ssa = Ssa::new(&self.graph, self.proto.max_stack_size);
@@ -354,7 +351,7 @@ impl<'c> FunctionLifter<'c> {
         let mut bindings = vec![DebugBinding::default(); self.proto.locals.len()];
         let mut close_loads = Vec::new();
 
-        let mut params: Vec<_> = (0..self.proto.num_params)
+        let params: Vec<_> = (0..self.proto.num_params)
             .map(|reg| {
                 let value = ssa.alloc();
                 ssa.write_entry(reg, value);
@@ -367,23 +364,19 @@ impl<'c> FunctionLifter<'c> {
 
         let mut blocks = vec![None; self.graph.len()];
         for block_index in self.graph.reverse_post_order() {
-            blocks[block_index] = Some(self.lift_block(
-                block_index,
+            let lifter = BlockLifter::new(
+                &self,
                 &mut ssa,
                 &mut packs,
                 &mut bindings,
                 &mut close_loads,
-            )?);
-        }
-
-        for (block_index, block) in blocks.iter().enumerate() {
-            if block.is_none() {
-                anyhow::bail!("reachable bb{block_index} was not lifted");
-            }
+                block_index,
+            );
+            blocks[block_index] = Some(lifter.lift()?);
         }
 
         let mut cfg = ControlFlowGraph::from_nodes_and_exits(blocks.into_iter().map(|block| {
-            let block = block.expect("validated above");
+            let block = block.expect("every raw block is reachable");
             let targets = block.exit.targets();
             (block, targets)
         }));
@@ -391,17 +384,13 @@ impl<'c> FunctionLifter<'c> {
         let (values, aliases, entry) = ssa.finish(&mut cfg);
 
         let read = resolve_aliases(&mut cfg, &values, &aliases);
-        for p in &mut params {
-            *p = resolve_alias(*p, &aliases)
-        }
 
         // Closing a cell loads its value back into the register, which is dead
         // when the register is never read again, as at the end of a scope.
         let mut dead_loads = ArenaSet::new(&values);
         dead_loads.extend(
             close_loads
-                .iter()
-                .map(|value| resolve_alias(*value, &aliases))
+                .into_iter()
                 .filter(|value| !read.contains(*value)),
         );
         for block in cfg.items_mut() {
@@ -443,18 +432,6 @@ impl<'c> FunctionLifter<'c> {
 
         Ok(function)
     }
-
-    /// Lifts one complete bytecode block.
-    fn lift_block<'l, 'g>(
-        &'l self,
-        block: usize,
-        ssa: &'l mut Ssa<'g, ControlFlowGraph<RawBlock<'c>>>,
-        packs: &'l mut Arena<Pack>,
-        bindings: &'l mut [DebugBinding],
-        close_loads: &'l mut Vec<ValueId>,
-    ) -> Result<Block> {
-        BlockLifter::new(self, ssa, packs, bindings, close_loads, block)?.lift()
-    }
 }
 
 /// Mutable state for lifting one complete basic block.
@@ -494,9 +471,9 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
         bindings: &'l mut [DebugBinding],
         close_loads: &'l mut Vec<ValueId>,
         block: usize,
-    ) -> Result<Self> {
+    ) -> Self {
         let capture_state = function.captures.block_states[block].clone();
-        Ok(Self {
+        Self {
             function,
             ssa,
             packs,
@@ -508,13 +485,13 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
             pending: None,
             deferred: vec![None; function.proto.max_stack_size as usize].into_boxed_slice(),
             capture_state,
-        })
+        }
     }
 
     /// Lifts the block body and its exit.
     fn lift(mut self) -> Result<Block> {
         while let Some(instr) = self.next() {
-            self.flush_pending_before(instr)?;
+            self.flush_pending_before(instr);
             self.lift_instr(instr)?;
         }
 
@@ -564,9 +541,13 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
         Some(self.instr_at(self.cursor)?.instr)
     }
 
-    /// Returns the current bytecode program counter.
+    /// Returns the program counter of the instruction that was just consumed.
     fn current_pc(&self) -> Option<u32> {
-        Some(self.instr_at(self.cursor.saturating_sub(1))?.word_pc)
+        let pos = self.cursor.checked_sub(1)?;
+        match self.instr_at(pos) {
+            Some(decoded) => Some(decoded.word_pc),
+            None => self.function.graph[self.block].exit_pc,
+        }
     }
 
     /// Allocates a immutable value identity.
@@ -809,7 +790,7 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
     }
 
     /// Closes captured cells and moves their values back into registers.
-    fn close_cells(&mut self, from_reg: u8) -> Result<()> {
+    fn close_cells(&mut self, from_reg: u8) {
         for reg in from_reg..self.function.proto.max_stack_size {
             let Some(cell) = self.open_cell(reg) else {
                 continue;
@@ -824,21 +805,15 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
         }
 
         self.capture_state.close(from_reg);
-        Ok(())
-    }
-
-    /// Marks an open pack as unavailable to later variadic consumers.
-    fn flush_pending(&mut self) {
-        self.pending = None;
     }
 
     /// Flushes deferred values unless this instruction preserves or consumes them.
-    fn flush_pending_before(&mut self, instr: il::Instr) -> Result<()> {
+    fn flush_pending_before(&mut self, instr: il::Instr) {
         let Some(pending) = self.pending else {
-            return Ok(());
+            return;
         };
 
-        let base = pending.base();
+        let base = pending.base;
         let consumed = match instr {
             il::Instr::Call {
                 func, arg_count, ..
@@ -848,15 +823,13 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
                 count,
                 ..
             } if Count::from(count).is_variadic() => base >= values,
-            il::Instr::NameCall { .. } | il::Instr::NameCallUData { .. } => match self.peek() {
+            // `lift_namecall` already checks that the CALL is there.
+            il::Instr::NameCall { .. } | il::Instr::NameCallUData { .. } => matches!(
+                self.peek(),
                 Some(il::Instr::Call {
                     func, arg_count, ..
-                }) if Count::from(arg_count).is_variadic() && base >= reg_add(func, 2) => true,
-                _ => bail!(
-                    "malformed bytecode: NAMECALL at {:?} is not followed by CALL",
-                    self.current_pc()
-                ),
-            },
+                }) if Count::from(arg_count).is_variadic() && base >= reg_add(func, 2)
+            ),
             _ => false,
         };
 
@@ -875,10 +848,8 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
         };
 
         if !consumed && !preserves {
-            self.flush_pending();
+            self.pending = None;
         }
-
-        Ok(())
     }
 
     /// Takes a pending open pack and prefixes earlier fixed registers.
@@ -888,15 +859,15 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
             .take()
             .context("variadic consumer without open values")?;
         ensure!(
-            pending.base() >= first,
+            pending.base >= first,
             "open values start before variadic consumer base"
         );
 
-        let head = self.read_regs(first, pending.base() - first);
+        let head = self.read_regs(first, pending.base - first);
         Ok(if head.is_empty() {
-            pending.pack()
+            pending.pack
         } else {
-            self.open_pack(head, pending.pack())
+            self.open_pack(head, pending.pack)
         })
     }
 
@@ -910,10 +881,7 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
         let il::Constant::String(string) = constant else {
             bail!("expected string constant at {id:?}, got {constant:?}");
         };
-        self.function
-            .chunk
-            .get_string(*string)
-            .with_context(|| format!("invalid string id {string:?}"))
+        self.function.string(*string)
     }
 
     /// Resolves one UTF-8 name constant.
@@ -948,11 +916,7 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
             il::Constant::Number(value) => self.constant(ir::Constant::Number(*value)),
             il::Constant::Integer(value) => self.constant(ir::Constant::Integer(*value)),
             il::Constant::String(string) => {
-                let value = self
-                    .function
-                    .chunk
-                    .get_string(*string)
-                    .with_context(|| format!("invalid string id {string:?}"))?;
+                let value = self.function.string(*string)?;
                 self.constant(ir::Constant::String(value))
             }
             il::Constant::Import(path) => self.emit_import(*path)?,
@@ -1012,15 +976,7 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
     fn emit_import(&mut self, path: ImportPath) -> Result<ValueId> {
         let mut names = Vec::new();
         for id in path.const_ids()? {
-            let Some(il::Constant::String(string)) = self.function.proto.get_constant(id) else {
-                bail!("import path component {id:?} is not a string constant");
-            };
-            let name = self
-                .function
-                .chunk
-                .get_string(*string)
-                .with_context(|| format!("invalid import string id {string:?}"))?;
-            names.push(name);
+            names.push(self.const_string(id)?);
         }
 
         let mut names = names.into_iter();
@@ -1107,12 +1063,8 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
         match Count::from(count) {
             Count::Number(count) => self.write_pack(dest, count, pack),
             Count::Variadic => {
-                ensure!(
-                    self.pending.is_none(),
-                    "call overwrites pending open values"
-                );
                 self.defer_pack(dest, pack);
-                self.pending = Some(PendingValues::Call { base: dest, pack });
+                self.pending = Some(PendingValues { base: dest, pack });
             }
         }
         Ok(())
@@ -1167,15 +1119,7 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
                     Capture::Share(cell)
                 }
                 CAPTURE_REF => Capture::Share(self.open_cell_at(reg, self.capture_site())?),
-                CAPTURE_UPVAL => {
-                    let cell = self
-                        .function
-                        .upvalues
-                        .get(reg as usize)
-                        .copied()
-                        .with_context(|| format!("invalid captured upvalue {reg}"))?;
-                    Capture::Share(cell)
-                }
+                CAPTURE_UPVAL => Capture::Share(self.function.upvalue(reg)?),
                 _ => bail!("unknown capture type {capture_type}"),
             };
             captures.push(capture);
@@ -1242,23 +1186,13 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
                 self.emitted.push(ir::Instr::SetGlobal { name, value });
             }
             il::Instr::GetUpval { dest, upval } => {
-                let cell = self
-                    .function
-                    .upvalues
-                    .get(upval as usize)
-                    .copied()
-                    .with_context(|| format!("invalid upvalue {upval}"))?;
+                let cell = self.function.upvalue(upval)?;
                 let out = self.value();
                 self.emitted.push(ir::Instr::LoadCell { out, cell });
                 self.write_reg(dest, out);
             }
             il::Instr::SetUpval { src, upval } => {
-                let cell = self
-                    .function
-                    .upvalues
-                    .get(upval as usize)
-                    .copied()
-                    .with_context(|| format!("invalid upvalue {upval}"))?;
+                let cell = self.function.upvalue(upval)?;
                 let value = self.read_reg(src);
                 self.emitted.push(ir::Instr::StoreCell { cell, value });
             }
@@ -1431,7 +1365,7 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
                 };
                 self.lift_closure(dest, proto)?;
             }
-            il::Instr::CloseUpvals { reg } => self.close_cells(reg)?,
+            il::Instr::CloseUpvals { reg } => self.close_cells(reg),
             il::Instr::GetVarArgs { dest, count } => {
                 let pack = self.pack();
                 self.emitted.push(ir::Instr::VarArgs { out: pack });
@@ -1439,12 +1373,8 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
                 match Count::from(count) {
                     Count::Number(count) => self.write_pack(dest, count, pack),
                     Count::Variadic => {
-                        ensure!(
-                            self.pending.is_none(),
-                            "varargs overwrite pending open values"
-                        );
                         self.defer_pack(dest, pack);
-                        self.pending = Some(PendingValues::VarArgs { base: dest, pack });
+                        self.pending = Some(PendingValues { base: dest, pack });
                     }
                 }
             }
@@ -1455,7 +1385,9 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
             | il::Instr::FastCall { .. }
             | il::Instr::PrepVarArgs { .. }
             | il::Instr::Break
-            | il::Instr::Jump { .. }
+            | il::Instr::Coverage
+            | il::Instr::NativeCall => { /* not relevant to the lifter */ }
+            il::Instr::Jump { .. }
             | il::Instr::JumpBack { .. }
             | il::Instr::JumpIf { .. }
             | il::Instr::JumpIfNot { .. }
@@ -1476,10 +1408,8 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
             | il::Instr::ForgPrepNext { .. }
             | il::Instr::FornLoop { .. }
             | il::Instr::ForgLoop { .. }
-            | il::Instr::Coverage
-            | il::Instr::NativeCall => { /* not relevant to the lifter */ }
-            il::Instr::Return { .. } => {
-                bail!("RETURN remained in the raw block body")
+            | il::Instr::Return { .. } => {
+                bail!("{instr:?} remained in the raw block body")
             }
             il::Instr::Capture { .. } => {
                 bail!("CAPTURE was not consumed by closure lifting")
@@ -1492,16 +1422,15 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
     ///
     /// Returns a tuple of the lifted [`BlockExit`] and a vector of output values.
     fn lift_exit(&mut self) -> Result<(BlockExit, Vec<ValueId>)> {
+        self.cursor = self.instrs().len() + 1;
         let raw = &self.function.graph[self.block];
         let mut outputs = Vec::new();
         let exit = match &raw.exit {
             RawBlockExit::Jump(target) => {
-                self.flush_pending();
                 self.apply_exit_writes(raw, &mut outputs);
                 BlockExit::Jump(Edge::empty(*target))
             }
             RawBlockExit::Fallthrough(target) => {
-                self.flush_pending();
                 self.apply_exit_writes(raw, &mut outputs);
                 BlockExit::Fallthrough(Edge::empty(*target))
             }
@@ -1510,7 +1439,6 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
                 then_block,
                 else_block,
             } => {
-                self.flush_pending();
                 let condition = match cond {
                     Cond::Unary(reg) => self.read_reg(*reg),
                     Cond::Binary { lhs, op, rhs } => {
@@ -1536,7 +1464,6 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
                 body_block,
                 exit_block,
             } => {
-                self.flush_pending();
                 let start = self.read_reg(reg_add(*base, 2));
                 let end = self.read_reg(*base);
                 let step = self.read_reg(reg_add(*base, 1));
@@ -1556,7 +1483,6 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
                 exit_block,
                 ..
             } => {
-                self.flush_pending();
                 self.apply_exit_writes(raw, &mut outputs);
                 BlockExit::NumericForLoop {
                     body_edge: Edge::empty(*body_block),
@@ -1568,7 +1494,6 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
                 body_block,
                 exit_block,
             } => {
-                self.flush_pending();
                 let values = [
                     self.read_reg(*base),
                     self.read_reg(reg_add(*base, 1)),
@@ -1593,7 +1518,6 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
                 exit_block,
                 result_count,
             } => {
-                self.flush_pending();
                 self.apply_exit_writes(raw, &mut outputs);
                 let variables = (0..*result_count)
                     .map(|index| {
@@ -1609,7 +1533,6 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
             }
             RawBlockExit::Return { base, count } => match Count::from(*count) {
                 Count::Number(count) => {
-                    self.flush_pending();
                     let values = self.read_regs(*base, count);
                     BlockExit::Return(self.fixed_pack(values))
                 }
@@ -1676,11 +1599,6 @@ fn resolve_aliases(
 ) -> ArenaSet<Value> {
     let mut read = ArenaSet::new(values);
     for block in cfg.items_mut() {
-        for output in &mut block.outputs {
-            *output = resolve_alias(*output, aliases);
-        }
-        block.outputs.sort_unstable();
-        block.outputs.dedup();
         for instr in &mut block.instrs {
             resolve_instr(instr, aliases);
             read.extend(instr.used_values());
@@ -1694,28 +1612,28 @@ fn resolve_aliases(
     read
 }
 
-/// Rewrites value references in an IR instruction.
+/// Rewrites the values an IR instruction reads.
 fn resolve_instr(instr: &mut ir::Instr, aliases: &IndexMap<ValueId, ValueId>) {
+    // Only phi values have aliases, so we don't need to resolve variables
+    // defined by instructions.
+
     let resolve = |value: &mut ValueId| *value = resolve_alias(*value, aliases);
     match instr {
-        ir::Instr::Const { out, .. }
-        | ir::Instr::GetGlobal { out, .. }
-        | ir::Instr::NewTable { out } => resolve(out),
-        ir::Instr::VarArgs { .. } => {}
-        ir::Instr::Copy { out, value } | ir::Instr::Unary { out, value, .. } => {
-            resolve(out);
-            resolve(value);
-        }
-        ir::Instr::Closure { out, captures, .. } => {
-            resolve(out);
+        ir::Instr::Const { .. }
+        | ir::Instr::GetGlobal { .. }
+        | ir::Instr::NewTable { .. }
+        | ir::Instr::VarArgs { .. }
+        | ir::Instr::Project { .. }
+        | ir::Instr::LoadCell { .. } => {}
+        ir::Instr::Copy { value, .. } | ir::Instr::Unary { value, .. } => resolve(value),
+        ir::Instr::Closure { captures, .. } => {
             for capture in captures {
                 if let Capture::Copy(value) = capture {
                     resolve(value);
                 }
             }
         }
-        ir::Instr::GetTable { out, table, key } => {
-            resolve(out);
+        ir::Instr::GetTable { table, key, .. } => {
             resolve(table);
             resolve(key);
         }
@@ -1725,28 +1643,22 @@ fn resolve_instr(instr: &mut ir::Instr, aliases: &IndexMap<ValueId, ValueId>) {
             resolve(value);
         }
         ir::Instr::SetGlobal { value, .. } => resolve(value),
-        ir::Instr::Binary { out, lhs, rhs, .. } => {
-            resolve(out);
+        ir::Instr::Binary { lhs, rhs, .. } => {
             resolve(lhs);
             resolve(rhs);
         }
-        ir::Instr::Concat { out, operands } => {
-            resolve(out);
-            operands.iter_mut().for_each(resolve)
-        }
+        ir::Instr::Concat { operands, .. } => operands.iter_mut().for_each(resolve),
         ir::Instr::Select {
-            out,
             condition,
             then_value,
             else_value,
+            ..
         } => {
-            resolve(out);
             resolve(condition);
             resolve(then_value);
             resolve(else_value);
         }
         ir::Instr::MakePack { head, .. } => head.iter_mut().for_each(resolve),
-        ir::Instr::Project { out, .. } | ir::Instr::LoadCell { out, .. } => resolve(out),
         ir::Instr::Call { function, .. } => resolve(function),
         ir::Instr::MethodCall { object, .. } => resolve(object),
         ir::Instr::OpenCell { value, .. } | ir::Instr::StoreCell { value, .. } => resolve(value),
@@ -1968,6 +1880,7 @@ fn merge_raw_chains(blocks: &mut Vec<RawBlock<'_>>) {
             // avoids needing `Default` or `Clone` on these fields.
             std::mem::swap(&mut previous.exit_writes, &mut block.exit_writes);
             std::mem::swap(&mut previous.exit, &mut block.exit);
+            previous.exit_pc = block.exit_pc;
         } else {
             old_to_new[read] = Some(write);
             blocks.swap(write, read);
@@ -2044,6 +1957,7 @@ fn reachable_raw_blocks<'p>(proto: &'p Proto) -> Result<Vec<RawBlock<'p>>> {
                 instrs: Cow::Borrowed(&[]),
                 exit_writes: SmallVec::new(),
                 exit: RawBlockExit::Fallthrough(1),
+                exit_pc: None,
             },
         );
     }

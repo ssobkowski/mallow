@@ -47,7 +47,7 @@
 //! | Kind        | Name               | Condition tested at | Latches               |
 //! |-------------|--------------------|---------------------|-----------------------|
 //! | Pre-test    | While              | header              | body end, `continue`  |
-//! | Post-test   | Repeat Until       | latch               | one                   |
+//! | Post-test   | Repeat Until       | latch               | at least one          |
 //! | Post-test   | Numeric For        | latch (loop instr)  | at most one           |
 //! | Post-test   | Generic For        | latch (loop instr)  | at most one           |
 //!
@@ -58,10 +58,11 @@
 //! One comes from the end of the body, and every other one comes from a `continue`.
 //!
 //! **Post-test loops.** Post-test loops use headers as regular body blocks, as the condition
-//! is owned by the latch. Unlike pre-test loops, there is only one latch. Every `continue` in
-//! the loop jumps to the latch on the body's end. For-loops have dedicated instructions that
-//! make their discovery very explicit and easy. Specific single block post test loops _can_ have
-//! headers that are also the latches.
+//! is owned by the latch. Every `continue` in the loop jumps to the latch on the body's end.
+//! Directly nested post-test loops share one header, so discovery merges them into one loop
+//! with one latch per source loop. For-loops have dedicated instructions that make their
+//! discovery very explicit and easy. Specific single block post test loops _can_ have headers
+//! that are also the latches.
 //!
 //! This architecture deliberately doesn't explicitly recognize an infinite post-test loop
 //! as a `repeat until`. It's quite hard to do up front, causes issues and requires very careful
@@ -214,7 +215,7 @@
 //!    scope emits.
 //! 2. An edge to the continue point of the current loop becomes a `continue`.
 //!    `nir::passes::jumps` drops the one at the end of a loop body again.
-//! 3. An edge to a lexical exit of the current loop becomes a `break`.
+//! 3. An edge to the lexical exit of the current loop becomes a `break`.
 //! 4. An edge to a block that leads straight to a `return` becomes a copy of the
 //!    blocks on the way and the `return`. Luau often shares one such block
 //!    between several branches, and each of them gets its own copy.
@@ -230,9 +231,9 @@
 //! ## Loops
 //!
 //! - **Header**: the target of every backedge of the loop
-//! - **Latch**: the source of a backedge. A post-test loop has exactly one
-//!   latch, and a `while` loop has at least one. A `for` loop has one, or none
-//!   when its body always breaks or returns.
+//! - **Latch**: the source of a backedge. A `while` or infinite loop has at
+//!   least one. A `for` loop has one, or none when its body always breaks or
+//!   returns.
 //! - **Guard**: the [decision](#conditions) at the header of a pre-test
 //!   loop. It enters the body or leaves the loop.
 //! - **Prep block**: the block just before a `for` loop that sets up variables
@@ -247,8 +248,8 @@
 //!   from inside the natural body reaches.
 //! - **Lexical body**: a set of blocks _included_ in the loop syntactically.
 //!   For a `while` loop it leaves out the guard.
-//! - **Lexical exits**: a set of blocks that appear right after the loop
-//!   syntactically.
+//! - **Lexical exit**: the block that appears right after the loop
+//!   syntactically. A loop that only ends through `return` has none.
 //!
 //! ## Conditions
 //!
@@ -289,8 +290,6 @@ pub(crate) enum Predicate {
     },
     /// Always succeeds.
     True,
-    /// Always fails.
-    False,
     /// Negates one condition.
     Not(Box<Predicate>),
     /// Requires both conditions in source evaluation order.
@@ -304,8 +303,6 @@ impl Predicate {
     #[must_use]
     fn invert(self) -> Self {
         match self {
-            Self::True => Self::False,
-            Self::False => Self::True,
             Self::Not(inner) => *inner,
             other => Self::Not(Box::new(other)),
         }
@@ -314,23 +311,13 @@ impl Predicate {
     /// Combines two conditions with source-level short-circuit `and`.
     #[must_use]
     fn and(lhs: Self, rhs: Self) -> Self {
-        match (lhs, rhs) {
-            (Self::False, _) => Self::False,
-            (Self::True, rhs) => rhs,
-            (lhs, Self::True) => lhs,
-            (lhs, rhs) => Self::And(Box::new(lhs), Box::new(rhs)),
-        }
+        Self::And(Box::new(lhs), Box::new(rhs))
     }
 
     /// Combines two conditions with source-level short-circuit `or`.
     #[must_use]
     fn or(lhs: Self, rhs: Self) -> Self {
-        match (lhs, rhs) {
-            (Self::True, _) => Self::True,
-            (Self::False, rhs) => rhs,
-            (lhs, Self::False) => lhs,
-            (lhs, rhs) => Self::Or(Box::new(lhs), Box::new(rhs)),
-        }
+        Self::Or(Box::new(lhs), Box::new(rhs))
     }
 }
 
@@ -339,7 +326,6 @@ impl fmt::Display for Predicate {
         match self {
             Self::Value { value, .. } => write!(f, "%v{}", value.index()),
             Self::True => write!(f, "true"),
-            Self::False => write!(f, "false"),
             Self::Not(inner) => write!(f, "not ({inner})"),
             Self::And(lhs, rhs) => write!(f, "({lhs}) and ({rhs})"),
             Self::Or(lhs, rhs) => write!(f, "({lhs}) or ({rhs})"),
@@ -460,11 +446,8 @@ impl Scope<'_> {
             branch_exits.insert(follow);
         }
         if let Some(lp) = self.current_loop {
-            // Tails other than the continue point stay inside the branch.
-            // Their statements are structured there, and only their final
-            // jump back is implicit. A `for` latch with statements is both
-            // the continue point and a tail, and the branch still owns it as
-            // loop payload (see `is_follow_candidate`).
+            // Tails stay inside the branch. Their statements are structured
+            // there, and only their final jump back is implicit.
             branch_exits.extend(lp.continue_point());
             branch_exits.extend(lp.lexical_exit);
         }
@@ -478,8 +461,7 @@ impl Scope<'_> {
     /// scope exit, the fallthrough, and the continue point and break paths of
     /// the current loop all stay out.
     fn can_merge(&self, block: usize) -> bool {
-        self.blocks.contains(block)
-            && !self.exits.contains(block)
+        self.owns(block)
             && self.fallthrough != Some(block)
             && self.current_loop.is_none_or(|lp| {
                 lp.continue_point() != Some(block) && !lp.break_paths.contains(block)
@@ -661,8 +643,13 @@ impl<'f, 'd> Structurer<'f, 'd> {
         let mut visited = IndexSet::default();
         let mut current = scope.entry;
 
-        while scope.owns(current) && visited.insert(current) {
+        while scope.owns(current) {
             trace.line(1, format_args!("visit block {}", current));
+            ensure!(
+                visited.insert(current),
+                "scope at bb{} reaches bb{current} twice",
+                scope.entry
+            );
 
             if let Some(lp) = self.recognize_loop(current, scope) {
                 let next = lp.lexical_exit;
@@ -721,10 +708,11 @@ impl<'f, 'd> Structurer<'f, 'd> {
                     break;
                 }
                 // The latch of a `for` loop ends its body, and the loop
-                // syntax spells its jumps. Every branch is a conditional.
-                BlockExit::NumericForLoop { .. }
-                | BlockExit::GenericForLoop { .. }
-                | BlockExit::Branch { .. } => break,
+                // syntax spells its jumps.
+                BlockExit::NumericForLoop { .. } | BlockExit::GenericForLoop { .. } => break,
+                BlockExit::Branch { .. } => {
+                    unreachable!("every block with a branch exit is a conditional")
+                }
             }
         }
 
@@ -911,11 +899,15 @@ impl<'f, 'd> Structurer<'f, 'd> {
         };
 
         ipdom
-            .filter(|&ipdom| {
-                (scope.blocks.contains(ipdom) && !scope.exits.contains(ipdom))
-                    || scope.fallthrough == Some(ipdom)
+            .filter(|&ipdom| scope.owns(ipdom) || scope.fallthrough == Some(ipdom))
+            .or_else(|| {
+                self.scoped_follow(
+                    decision.then_target,
+                    decision.else_target,
+                    scope,
+                    &branch_exits,
+                )
             })
-            .or_else(|| self.scoped_follow(decision.then_target, decision.else_target, scope))
             .filter(|&follow| is_reachable_follow(follow))
     }
 
@@ -928,10 +920,15 @@ impl<'f, 'd> Structurer<'f, 'd> {
     /// branches.
     ///
     /// See [`Structurer::branch_reachable_distances`].
-    fn scoped_follow(&self, then_entry: usize, else_entry: usize, scope: &Scope) -> Option<usize> {
-        let branch_exits = scope.branch_exits(None);
-        let then_reachable = self.branch_reachable_distances(then_entry, scope, &branch_exits);
-        let else_reachable = self.branch_reachable_distances(else_entry, scope, &branch_exits);
+    fn scoped_follow(
+        &self,
+        then_entry: usize,
+        else_entry: usize,
+        scope: &Scope,
+        branch_exits: &IndexSet<usize>,
+    ) -> Option<usize> {
+        let then_reachable = self.branch_reachable_distances(then_entry, scope, branch_exits);
+        let else_reachable = self.branch_reachable_distances(else_entry, scope, branch_exits);
 
         then_reachable
             .iter()
@@ -1055,9 +1052,6 @@ impl<'f, 'd> Structurer<'f, 'd> {
             owned_boundary_entry(decision.else_target),
         );
 
-        trace.line(1, format_args!("then_blocks = {:?}", then_blocks));
-        trace.line(1, format_args!("else_blocks = {:?}", else_blocks));
-
         let build_branch = |entry: usize, mut blocks: IndexSet<usize>| {
             trace.line(
                 1,
@@ -1156,7 +1150,5 @@ pub(crate) fn structure(
     folding: &Folding,
     diagnostics: &Diagnostics,
 ) -> Result<Shape> {
-    ensure!(cfg.len() > 0, "cannot structure an empty function");
-
     Structurer::new(cfg, folding, diagnostics).structure()
 }
