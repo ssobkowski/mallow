@@ -1896,47 +1896,12 @@ fn merge_raw_chains(blocks: &mut Vec<RawBlock<'_>>) {
 
 /// Removes unreachable raw blocks and merges straight-line chains while retaining bytecode order.
 fn reachable_raw_blocks<'p>(proto: &'p Proto) -> Result<Vec<RawBlock<'p>>> {
-    let mut raw_blocks = build_raw_from_proto(proto)?;
+    let raw_blocks = build_raw_from_proto(proto)?;
     ensure!(!raw_blocks.is_empty(), "function contains no basic blocks");
 
-    for (block, raw) in raw_blocks.iter().enumerate() {
-        for target in raw.exit.targets() {
-            ensure!(
-                target < raw_blocks.len(),
-                "raw bb{block} targets invalid bb{target}"
-            );
-        }
-    }
-
+    let mut raw_blocks = retain_reachable(raw_blocks)?;
     thread_raw_jumps(&mut raw_blocks);
-
-    let mut reachable = IndexSet::default();
-    let mut pending = VecDeque::from([0]);
-    while let Some(block) = pending.pop_front() {
-        if reachable.insert(block) {
-            pending.extend(raw_blocks[block].exit.targets());
-        }
-    }
-
-    let mut old_to_new = vec![None; raw_blocks.len()];
-    let mut next = 0;
-    for (old, item) in old_to_new.iter_mut().enumerate() {
-        if reachable.contains(old) {
-            *item = Some(next);
-            next += 1;
-        }
-    }
-
-    let mut raw_blocks = raw_blocks
-        .into_iter()
-        .enumerate()
-        .filter_map(|(old, mut block)| {
-            reachable.contains(old).then(|| {
-                remap_raw_exit(&mut block.exit, &old_to_new);
-                block
-            })
-        })
-        .collect();
+    let mut raw_blocks = retain_reachable(raw_blocks)?;
 
     merge_raw_chains(&mut raw_blocks);
 
@@ -1963,6 +1928,44 @@ fn reachable_raw_blocks<'p>(proto: &'p Proto) -> Result<Vec<RawBlock<'p>>> {
     }
 
     Ok(raw_blocks)
+}
+
+/// Keeps the raw blocks that the entry reaches, in bytecode order.
+fn retain_reachable(raw_blocks: Vec<RawBlock<'_>>) -> Result<Vec<RawBlock<'_>>> {
+    let mut reachable = IndexSet::default();
+    let mut pending = VecDeque::from([0]);
+    while let Some(block) = pending.pop_front() {
+        if !reachable.insert(block) {
+            continue;
+        }
+        for target in raw_blocks[block].exit.targets() {
+            ensure!(
+                target < raw_blocks.len(),
+                "raw bb{block} targets invalid bb{target}"
+            );
+            pending.push_back(target);
+        }
+    }
+
+    let mut old_to_new = vec![None; raw_blocks.len()];
+    let mut next = 0;
+    for (old, item) in old_to_new.iter_mut().enumerate() {
+        if reachable.contains(old) {
+            *item = Some(next);
+            next += 1;
+        }
+    }
+
+    Ok(raw_blocks
+        .into_iter()
+        .enumerate()
+        .filter_map(|(old, mut block)| {
+            reachable.contains(old).then(|| {
+                remap_raw_exit(&mut block.exit, &old_to_new);
+                block
+            })
+        })
+        .collect())
 }
 
 /// Folds the diamond that Luau emits for a comparison used as a value into
