@@ -410,11 +410,19 @@ impl<'a> Materializer<'a> {
             .iter()
             .map(|value| self.local(*value))
             .collect::<Result<_>>()?;
-        let prologue = self
-            .initializations
-            .prologue
-            .iter()
-            .map(|storage| self.initialization(*storage))
+        let param_cells = self.function.param_cells.iter().map(|param_cell| {
+            Ok(Stmt::OpenCell {
+                cell: param_cell.cell,
+                value: self.value(param_cell.param)?,
+            })
+        });
+        let prologue = param_cells
+            .chain(
+                self.initializations
+                    .prologue
+                    .iter()
+                    .map(|storage| self.initialization(*storage)),
+            )
             .collect::<Result<_>>()?;
         let cell_locals = self.cell_locals()?;
         let bindings = self
@@ -453,18 +461,25 @@ impl<'a> Materializer<'a> {
 
     /// Finds the source local which backs every locally opened cell.
     fn cell_locals(&self) -> Result<IndexMap<CellId, LocalId>> {
-        let mut cell_locals = IndexMap::default();
-        for instr in self
+        let param_opens = self
+            .function
+            .param_cells
+            .iter()
+            .map(|param_cell| (param_cell.cell, param_cell.param));
+        let block_opens = self
             .function
             .cfg
             .items()
             .flat_map(|block| block.instrs.iter())
-        {
-            let fir::Instr::OpenCell { cell, value } = instr else {
-                continue;
-            };
-            let local = self.local(*value)?;
-            if let Some(previous) = cell_locals.insert(*cell, local)
+            .filter_map(|instr| match instr {
+                fir::Instr::OpenCell { cell, value } => Some((*cell, *value)),
+                _ => None,
+            });
+
+        let mut cell_locals = IndexMap::default();
+        for (cell, value) in param_opens.chain(block_opens) {
+            let local = self.local(value)?;
+            if let Some(previous) = cell_locals.insert(cell, local)
                 && self.locals[previous].source != self.locals[local].source
             {
                 bail!("cell was opened from unrelated source locals");

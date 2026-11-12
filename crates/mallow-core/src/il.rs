@@ -1,4 +1,5 @@
 use std::fmt;
+use std::ops::Range;
 
 use anyhow::{Result, ensure};
 use smallvec::{SmallVec, smallvec};
@@ -380,7 +381,6 @@ impl Instr {
     pub const LOP_COUNT: u8 = 86; // LOP__COUNT (not a valid opcode)
 
     /// Returns whether the given opcode requires an auxiliary register.
-    #[must_use]
     pub const fn opcode_requires_aux(opcode: u8) -> bool {
         matches!(
             opcode,
@@ -415,7 +415,6 @@ impl Instr {
     /// Returns whether one instruction must terminate its basic block.
     ///
     /// Note: This does not cover LoadB.
-    #[must_use]
     pub const fn is_branch_exit(&self) -> bool {
         matches!(
             self,
@@ -444,10 +443,16 @@ impl Instr {
         )
     }
 
-    /// Returns the indices of a physical register this instruction
-    /// writes to, if any.
-    pub fn written_registers(&self) -> SmallVec<[u8; 4]> {
-        match &self {
+    /// Returns the physical registers this instruction writes.
+    ///
+    /// The `top` parameter is only relevant when dealing with variadic
+    /// instructions ([`Instr::GetVarArgs`], [`Instr::Call`])
+    ///
+    /// # Panics
+    ///
+    /// Panics if the run goes past the last register.
+    pub fn written_registers(&self, top: u8) -> Range<u8> {
+        match *self {
             Instr::LoadNil { reg }
             | Instr::LoadB { reg, .. }
             | Instr::LoadN { reg, .. }
@@ -487,37 +492,28 @@ impl Instr {
             | Instr::SubRK { dest: reg, .. }
             | Instr::DivRK { dest: reg, .. }
             | Instr::IDiv { dest: reg, .. }
-            | Instr::IDivK { dest: reg, .. } => smallvec![*reg],
+            | Instr::IDivK { dest: reg, .. }
+            | Instr::GetTableN { dest: reg, .. }
+            | Instr::LoadKX { reg, .. } => reg_range(reg, 1),
+
+            Instr::NameCall { dest, .. } | Instr::NameCallUData { dest, .. } => reg_range(dest, 2),
 
             Instr::ForgLoop {
                 base, var_count, ..
-            } => {
-                let base = *base + 3;
-                debug_assert!(
-                    base.checked_add(*var_count).is_some(),
-                    "CALL return register overflow"
-                );
-                (base..base + *var_count).collect()
-            }
-            Instr::FornLoop { base, .. } => {
-                let reg = *base + 2;
-                smallvec![reg]
-            }
+            } => reg_range(reg_add(base, 3), var_count),
+            Instr::FornLoop { base, .. } => reg_range(reg_add(base, 2), 1),
 
             Instr::Call {
-                func, ret_count, ..
-            } => match Count::from(*ret_count) {
-                Count::Number(n) => reg_range(*func, n).collect(),
-                // TODO: how do you even determine this?
-                Count::Variadic => smallvec![],
+                func: first,
+                ret_count: count,
+                ..
+            }
+            | Instr::GetVarArgs { dest: first, count } => match Count::from(count) {
+                Count::Number(n) => reg_range(first, n),
+                Count::Variadic => first..top,
             },
 
-            Instr::GetVarArgs { dest, count } => match Count::from(*count) {
-                Count::Number(n) => reg_range(*dest, n).collect(),
-                Count::Variadic => unreachable!(),
-            },
-
-            _ => smallvec![],
+            _ => 0..0,
         }
     }
 
@@ -949,7 +945,6 @@ pub type Operands = SmallVec<[Operand; 4]>;
 
 impl Instr {
     /// Returns the assembly mnemonic of this instruction.
-    #[must_use]
     pub const fn mnemonic(&self) -> &'static str {
         match self {
             Instr::Nop => "NOP",
@@ -1045,7 +1040,6 @@ impl Instr {
     ///
     /// Runtime cache hints (`slot` fields) and aux words already folded into
     /// another operand are left out.
-    #[must_use]
     pub fn operands(&self) -> Operands {
         use Operand::{
             Bool, Builtin, ChildProto, Const, Count, HashSize, Import, Int, Jump, Reg, Skip, Upval,
@@ -1258,7 +1252,6 @@ impl Instr {
     /// word after the instruction header.
     ///
     /// Fastcall skips are not branches: the CALL they skip is always lifted.
-    #[must_use]
     pub fn branch_offset(&self) -> Option<i32> {
         match *self {
             Instr::Jump { offset }
@@ -1290,7 +1283,6 @@ impl Instr {
 
 impl DecodedInstr {
     /// Returns the word position this instruction branches to, if it branches.
-    #[must_use]
     pub fn branch_target(&self) -> Option<u32> {
         let offset = self.instr.branch_offset()?;
         self.word_pc.checked_add(1)?.checked_add_signed(offset)
@@ -1537,7 +1529,7 @@ pub const fn reg_add(reg: u8, offset: u8) -> u8 {
 /// # Panics
 ///
 /// Panics if the register range overflow occurs.
-pub const fn reg_range(start: u8, count: u8) -> impl Iterator<Item = u8> {
+pub const fn reg_range(start: u8, count: u8) -> Range<u8> {
     let end = start.checked_add(count).expect("register range overflow");
     start..end
 }

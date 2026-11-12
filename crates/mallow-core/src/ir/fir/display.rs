@@ -103,6 +103,17 @@ impl<W: StyledWrite> IrWriter<'_, '_, W> {
             self.punctuated(&function.upvalues, Self::cell)?;
             self.w.write_str(")")?;
         }
+        if !function.param_cells.is_empty() {
+            self.w.write_str(" ")?;
+            write_styled!(self.w, Style::Heading, "cells")?;
+            self.w.write_str("(")?;
+            self.punctuated(&function.param_cells, |this, param_cell| {
+                this.cell(&param_cell.cell)?;
+                this.w.write_str(" = ")?;
+                this.value(&param_cell.param)
+            })?;
+            self.w.write_str(")")?;
+        }
 
         self.w.write_str(" {\n")?;
         for (block_index, block) in function.cfg.enumerate() {

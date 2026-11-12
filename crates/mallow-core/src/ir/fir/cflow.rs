@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::ops::Range;
 
 use anyhow::{Result, anyhow};
 use smallvec::{SmallVec, smallvec};
@@ -42,7 +43,7 @@ pub struct RawBlock<'p> {
     /// The instructions of the block.
     pub(crate) instrs: Cow<'p, [DecodedInstr]>,
     /// The registers that the exit writes to.
-    pub(crate) exit_writes: SmallVec<[u8; 4]>,
+    pub(crate) exit_writes: Range<u8>,
     /// The block's exit.
     pub(crate) exit: RawBlockExit,
     /// Program counter of the instruction that ends the block, such as a jump
@@ -175,9 +176,9 @@ pub fn build_raw_from_proto<'p>(proto: &'p Proto) -> Result<Vec<RawBlock<'p>>> {
         };
 
         let mut exit_writes = if last_instr.is_branch_exit() {
-            last_instr.written_registers()
+            last_instr.written_registers(proto.max_stack_size)
         } else {
-            SmallVec::new()
+            0..0
         };
 
         let exit_instr_idx = end.saturating_sub(1);
@@ -335,7 +336,7 @@ pub fn build_raw_from_proto<'p>(proto: &'p Proto) -> Result<Vec<RawBlock<'p>>> {
             }
             Instr::FornPrep { base, .. } => {
                 let target = branch_target_idx(&proto.instrs, exit_instr_idx)?;
-                exit_writes = smallvec![reg_add(base, 2)];
+                exit_writes = reg_range(reg_add(base, 2), 1);
                 RawBlockExit::FornPrep {
                     base,
                     body_block: block_idx + 1,
@@ -370,7 +371,7 @@ pub fn build_raw_from_proto<'p>(proto: &'p Proto) -> Result<Vec<RawBlock<'p>>> {
                     )),
                 }?;
 
-                exit_writes = reg_range(reg_add(base, 3), result_count).collect();
+                exit_writes = reg_range(reg_add(base, 3), result_count);
 
                 RawBlockExit::ForgPrep {
                     base,

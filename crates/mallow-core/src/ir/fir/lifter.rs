@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::VecDeque;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -9,7 +8,8 @@ use smol_str::{SmolStr, ToSmolStr};
 use super::cflow::{Cond, CondRhs, RawBlock, RawBlockExit, build_raw_from_proto};
 use super::ssa::Ssa;
 use super::{
-    self as ir, Block, BlockExit, Capture, DebugBinding, Function, Pack, PackId, Value, ValueId,
+    self as ir, Block, BlockExit, Capture, DebugBinding, Function, Pack, PackId, ParamCell, Value,
+    ValueId,
 };
 use crate::collections::{ArenaSet, HashMap, HashSet, IndexMap, IndexSet};
 use crate::common::ByteString;
@@ -52,66 +52,91 @@ enum OpenSite {
     Capture { block: usize, instr: usize },
     /// A cell forced open at the end of a block, before the block's exit.
     Hoisted { block: usize, reg: u8 },
+    /// A cell forced open with the function, before the entry block runs.
+    Entry { reg: u8 },
+}
+
+/// Storage of one physical register during the capture analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegisterCell {
+    /// The register holds its value itself.
+    Unopened,
+    /// A cell holds the register's value.
+    Open(OpenSite),
+    /// A `CLOSEUPVALS` closed the register's cell.
+    Closed,
+}
+
+impl RegisterCell {
+    /// Returns the storage on a join of two paths. A path that closed the
+    /// cell closes it for the join. Paths that disagree otherwise leave the
+    /// register unopened.
+    fn meet(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Closed, _) | (_, Self::Closed) => Self::Closed,
+            _ if self == other => self,
+            _ => Self::Unopened,
+        }
+    }
 }
 
 /// Capture storage state for physical registers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CaptureState {
-    /// Site that opened each captured register's cell.
-    open: Box<[Option<OpenSite>]>,
+    /// Storage of each register.
+    cells: Box<[RegisterCell]>,
 }
 
 impl CaptureState {
     /// Creates a new capture state with the given amount of register slots.
     fn new(slots: u8) -> Self {
         Self {
-            open: vec![None; slots as usize].into_boxed_slice(),
+            cells: vec![RegisterCell::Unopened; slots as usize].into_boxed_slice(),
         }
     }
 
     /// Returns the site that opened one register's cell.
     fn open_site(&self, reg: u8) -> Option<OpenSite> {
-        self.open[reg as usize]
+        match self.cells[reg as usize] {
+            RegisterCell::Open(site) => Some(site),
+            RegisterCell::Unopened | RegisterCell::Closed => None,
+        }
     }
 
     /// Opens one register's cell at a site unless it is already open.
     ///
     /// Returns whether this site opened the cell.
     fn open_at(&mut self, reg: u8, site: OpenSite) -> bool {
-        let slot = &mut self.open[reg as usize];
-        let opened = slot.is_none();
-        slot.get_or_insert(site);
-        opened
+        let cell = &mut self.cells[reg as usize];
+        if matches!(cell, RegisterCell::Open(_)) {
+            return false;
+        }
+        *cell = RegisterCell::Open(site);
+        true
     }
 
     /// Closes captured registers.
     fn close(&mut self, from_reg: u8) {
-        self.open[from_reg as usize..].fill(None);
+        self.cells[from_reg as usize..].fill(RegisterCell::Closed);
     }
 
-    /// Merges a predecessor's exit state into this state.
-    ///
-    /// # Returns
-    ///
-    /// Returns registers whose predecessors have a conflict for whether
-    /// this cell should be opened or closed.
-    fn merge(&mut self, other: &Self) -> SmallVec<[u8; 4]> {
-        let mut conflicts = SmallVec::new();
-        for (reg, (this, other)) in self.open.iter_mut().zip(&other.open).enumerate() {
-            if this != other {
-                conflicts.push(reg as u8);
-                *this = None;
-            }
+    /// Records a write to a register. A closed register then holds a new
+    /// value, which can belong to a new local.
+    fn write(&mut self, reg: u8) {
+        let cell = &mut self.cells[reg as usize];
+        if *cell == RegisterCell::Closed {
+            *cell = RegisterCell::Unopened;
         }
-        conflicts
     }
 
     /// Merges the exit states of a block's predecessors into its entry state.
     ///
     /// # Returns
     ///
-    /// Returns the merged state and the registers its predecessors disagree on.
-    /// A block without predecessors starts with every register closed.
+    /// Returns the merged state and the registers that conflict. A register
+    /// conflicts when its predecessors disagree about it and none of them
+    /// closed it. A block without predecessors starts with every register
+    /// unopened.
     fn merged<'a>(
         slots: u8,
         inputs: impl IntoIterator<Item = &'a Self>,
@@ -122,16 +147,23 @@ impl CaptureState {
         };
 
         let mut state = first.clone();
-        let mut conflicts = SmallVec::new();
+        // Registers where some input differs from the first one. The set
+        // only allocates once an input differs.
+        let mut differs = IndexSet::new();
         for input in inputs {
-            for reg in state.merge(input) {
-                // This is quadratic in theory but probably small enough to not cause issues.
-                // If it does, see RegSet.
-                if !conflicts.contains(&reg) {
-                    conflicts.push(reg);
+            for (reg, (cell, other)) in state.cells.iter_mut().zip(&input.cells).enumerate() {
+                if first.cells[reg] != *other {
+                    differs.insert(reg);
                 }
+                *cell = cell.meet(*other);
             }
         }
+
+        let conflicts = differs
+            .into_iter()
+            .filter(|&reg| state.cells[reg] != RegisterCell::Closed)
+            .map(|reg| reg as u8)
+            .collect();
         (state, conflicts)
     }
 
@@ -157,7 +189,9 @@ impl CaptureState {
                     }
                 }
                 il::Instr::CloseUpvals { reg } => self.close(reg),
-                _ => {}
+                other => other
+                    .written_registers(self.cells.len() as u8)
+                    .for_each(|reg| self.write(reg)),
             }
         }
         for &reg in hoists {
@@ -165,6 +199,9 @@ impl CaptureState {
             if self.open_at(reg, site) {
                 on_open(site, reg);
             }
+        }
+        for reg in raw.exit_writes.clone() {
+            self.write(reg);
         }
     }
 }
@@ -177,6 +214,8 @@ struct FunctionCaptures {
     block_states: Box<[CaptureState]>,
     /// Registers forced open at the end of each raw block.
     block_hoists: Box<[SmallVec<[u8; 4]>]>,
+    /// Registers forced open with the function, before the entry block runs.
+    entry_hoists: SmallVec<[u8; 4]>,
 }
 
 impl FunctionCaptures {
@@ -185,6 +224,8 @@ impl FunctionCaptures {
     /// Capture states flow along control-flow edges. When predecessors of a join disagree
     /// about a register's cell, the cell is hoisted to the end of the join's immediate
     /// dominator so that every path into the join shares it, and the analysis reruns.
+    /// A join where any path closed the cell has it closed, and needs no hoist. See
+    /// [`RegisterCell::meet`].
     fn analyze(
         slots: u8,
         cfg: &ControlFlowGraph<RawBlock<'_>>,
@@ -192,10 +233,12 @@ impl FunctionCaptures {
     ) -> Result<Self> {
         let idoms = cfg.build_idoms();
         let mut block_hoists = vec![SmallVec::new(); cfg.len()].into_boxed_slice();
+        let mut entry_hoists = SmallVec::new();
         let mut hoisted = HashSet::default();
 
         loop {
-            let (block_states, conflicts, sites) = Self::propagate(slots, cfg, &block_hoists);
+            let (block_states, conflicts, sites) =
+                Self::propagate(slots, cfg, &block_hoists, &entry_hoists);
             if conflicts.is_empty() {
                 // Allocation does not make a cell active. Opening sites activate it while lifting.
                 let register_cells = sites
@@ -212,6 +255,7 @@ impl FunctionCaptures {
                     register_cells,
                     block_states,
                     block_hoists,
+                    entry_hoists,
                 });
             }
 
@@ -221,9 +265,11 @@ impl FunctionCaptures {
                     "captured R{reg} still disagrees at bb{join} after hoisting its cell"
                 );
 
-                // The entry has no predecessors, so every join has an immediate dominator.
-                let dominator = idoms.idom(join).expect("a join is not the entry");
-                block_hoists[dominator].push(reg);
+                // Only the entry block has no immediate dominator.
+                match idoms.idom(join) {
+                    Some(dominator) => block_hoists[dominator].push(reg),
+                    None => entry_hoists.push(reg),
+                }
             }
         }
     }
@@ -237,21 +283,33 @@ impl FunctionCaptures {
         slots: u8,
         cfg: &ControlFlowGraph<RawBlock<'_>>,
         block_hoists: &[SmallVec<[u8; 4]>],
+        entry_hoists: &[u8],
     ) -> (Box<[CaptureState]>, Vec<(usize, u8)>, Vec<(OpenSite, u8)>) {
         let order: Vec<_> = cfg.reverse_post_order().collect();
         let mut exits: Vec<Option<CaptureState>> = vec![None; cfg.len()];
         let mut entries = vec![CaptureState::new(slots); cfg.len()].into_boxed_slice();
+        let mut sites = Vec::new();
+
+        let mut function_entry = CaptureState::new(slots);
+        for &reg in entry_hoists {
+            let site = OpenSite::Entry { reg };
+            if function_entry.open_at(reg, site) {
+                sites.push((site, reg));
+            }
+        }
 
         // Predecessors that have not been visited yet are skipped.
         let entry_state = |block: usize, exits: &[Option<CaptureState>]| {
+            let function_entry = (block == cfg.entry()).then_some(&function_entry);
             CaptureState::merged(
                 slots,
-                cfg.predecessors(block)
-                    .filter_map(|predecessor| exits[predecessor].as_ref()),
+                function_entry.into_iter().chain(
+                    cfg.predecessors(block)
+                        .filter_map(|predecessor| exits[predecessor].as_ref()),
+                ),
             )
         };
 
-        // Merging only ever closes registers, so this terminates.
         let mut changed = true;
         while changed {
             changed = false;
@@ -268,7 +326,6 @@ impl FunctionCaptures {
         }
 
         let mut conflicts = Vec::new();
-        let mut sites = Vec::new();
         for &block in &order {
             let (mut state, block_conflicts) = entry_state(block, &exits);
             conflicts.extend(block_conflicts.into_iter().map(|reg| (block, reg)));
@@ -344,6 +401,33 @@ impl<'c> FunctionLifter<'c> {
             .with_context(|| format!("invalid string id {id:?}"))
     }
 
+    /// Returns the cells that open with the function, each holding its parameter.
+    fn param_cells(
+        &self,
+        params: &[ValueId],
+        bindings: &mut [DebugBinding],
+    ) -> Result<Vec<ParamCell>> {
+        self.captures
+            .entry_hoists
+            .iter()
+            .map(|&reg| {
+                // A register that is live into the entry block is defined before the
+                // first instruction, which only a parameter is.
+                let param = *params.get(reg as usize).with_context(|| {
+                    format!("captured R{reg} is open on entry but is not a parameter")
+                })?;
+                let cell = self
+                    .captures
+                    .cell(OpenSite::Entry { reg })
+                    .with_context(|| format!("R{reg} has no cell opened on entry"))?;
+                if let Some(index) = self.proto.local_index_at(reg, 0) {
+                    bindings[index].cells.push(cell);
+                }
+                Ok(ParamCell { cell, param })
+            })
+            .collect()
+    }
+
     /// Lifts blocks, seals SSA, resolves aliases, and verifies the function.
     fn lift(self, type_info: ProtoTypeInfo) -> Result<Function> {
         let mut ssa = Ssa::new(&self.graph, self.proto.max_stack_size);
@@ -361,6 +445,7 @@ impl<'c> FunctionLifter<'c> {
                 value
             })
             .collect();
+        let param_cells = self.param_cells(&params, &mut bindings)?;
 
         let mut blocks = vec![None; self.graph.len()];
         for block_index in self.graph.reverse_post_order() {
@@ -419,6 +504,7 @@ impl<'c> FunctionLifter<'c> {
             bindings,
             params,
             entry,
+            param_cells,
             is_vararg: self.proto.is_vararg,
             upvalues: self.upvalues,
             values,
@@ -1502,8 +1588,8 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
                 self.apply_exit_writes(raw, &mut outputs);
                 let variables = raw
                     .exit_writes
-                    .iter()
-                    .map(|reg| self.read_reg_in(*body_block, *reg))
+                    .clone()
+                    .map(|reg| self.read_reg_in(*body_block, reg))
                     .collect();
                 BlockExit::GenericFor {
                     body_edge: Edge::empty(*body_block),
@@ -1547,7 +1633,7 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
 
     /// Applies register definitions produced by a bytecode block exit.
     fn apply_exit_writes(&mut self, raw: &RawBlock, outputs: &mut Vec<ValueId>) {
-        for &reg in &raw.exit_writes {
+        for reg in raw.exit_writes.clone() {
             let value = self.value();
             self.write_reg(reg, value);
             outputs.push(value);
@@ -1899,34 +1985,13 @@ fn reachable_raw_blocks<'p>(proto: &'p Proto) -> Result<Vec<RawBlock<'p>>> {
     let raw_blocks = build_raw_from_proto(proto)?;
     ensure!(!raw_blocks.is_empty(), "function contains no basic blocks");
 
+    // The first reachable retain drops dead fallthroughs we created
+    // earlier.
     let mut raw_blocks = retain_reachable(raw_blocks)?;
     thread_raw_jumps(&mut raw_blocks);
     let mut raw_blocks = retain_reachable(raw_blocks)?;
 
     merge_raw_chains(&mut raw_blocks);
-
-    // Give a looping entry block a preheader, so that the function entry has no
-    // predecessors and every join has an immediate dominator to open shared cells in.
-    if raw_blocks
-        .iter()
-        .any(|block| block.exit.targets().contains(&0))
-    {
-        for block in &mut raw_blocks {
-            for target in raw_exit_references_mut(&mut block.exit) {
-                *target += 1;
-            }
-        }
-        raw_blocks.insert(
-            0,
-            RawBlock {
-                instrs: Cow::Borrowed(&[]),
-                exit_writes: SmallVec::new(),
-                exit: RawBlockExit::Fallthrough(1),
-                exit_pc: None,
-            },
-        );
-    }
-
     Ok(raw_blocks)
 }
 

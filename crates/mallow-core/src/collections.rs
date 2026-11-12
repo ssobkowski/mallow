@@ -13,17 +13,18 @@ pub trait Index: Copy {
     fn index(self) -> usize;
 }
 
-impl Index for usize {
-    fn index(self) -> usize {
-        self
-    }
-}
+macro_rules! impl_index {
+    ($($t:ty),*) => {$(
+        impl Index for $t {
+            fn index(self) -> usize { self.into() }
+        }
 
-impl<K: Index> Index for &K {
-    fn index(self) -> usize {
-        (*self).index()
-    }
+        impl Index for &$t {
+            fn index(self) -> usize { (*self).into() }
+        }
+    )*};
 }
+impl_index!(u8, usize);
 
 impl<T> Index for Id<T> {
     fn index(self) -> usize {
@@ -31,9 +32,15 @@ impl<T> Index for Id<T> {
     }
 }
 
+impl<T> Index for &Id<T> {
+    fn index(self) -> usize {
+        Id::index(self)
+    }
+}
+
 /// A set of integer-like keys backed by a growable bitset.
 ///
-/// Iteration (available for `usize` keys) is in ascending order.
+/// Iteration yields the index of each key as a `usize`, in ascending order.
 pub struct IndexSet<K> {
     words: Vec<u64>,
     _key: PhantomData<fn() -> K>,
@@ -73,6 +80,13 @@ impl<K> Eq for IndexSet<K> {}
 impl<K: Index> IndexSet<K> {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            words: Vec::with_capacity(cap.div_ceil(64)),
+            _key: PhantomData,
+        }
     }
 
     /// Adds `key`, returning whether it was newly inserted.
@@ -152,6 +166,24 @@ impl<K: Index> IndexSet<K> {
     }
 }
 
+impl<K> IntoIterator for IndexSet<K> {
+    type Item = <IndexSetIntoIter as IntoIterator>::Item;
+    type IntoIter = IndexSetIntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        IndexSetIntoIter::new(self.words)
+    }
+}
+
+impl<'a, K> IntoIterator for &'a IndexSet<K> {
+    type Item = <IndexSetIter<'a> as IntoIterator>::Item;
+    type IntoIter = IndexSetIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        IndexSetIter::new(&self.words)
+    }
+}
+
 pub struct IndexSetIter<'a> {
     words: &'a [u64],
     idx: usize,
@@ -203,6 +235,17 @@ pub struct IndexSetIntoIter {
     cur: u64,
 }
 
+impl IndexSetIntoIter {
+    fn new(words: Vec<u64>) -> Self {
+        let cur = words.first().copied().unwrap_or(0);
+        Self {
+            words: words.into_boxed_slice(),
+            idx: 0,
+            cur,
+        }
+    }
+}
+
 impl Iterator for IndexSetIntoIter {
     type Item = usize;
 
@@ -230,26 +273,6 @@ impl Iterator for IndexSetIntoIter {
 }
 
 impl FusedIterator for IndexSetIntoIter {}
-
-impl<'a> IntoIterator for &'a IndexSet<usize> {
-    type Item = usize;
-    type IntoIter = IndexSetIter<'a>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.iter()
-    }
-}
-
-impl IntoIterator for IndexSet<usize> {
-    type Item = usize;
-    type IntoIter = IndexSetIntoIter;
-
-    fn into_iter(self) -> Self::IntoIter {
-        let words = self.words.into_boxed_slice();
-        let cur = words.first().copied().unwrap_or(0);
-        IndexSetIntoIter { words, idx: 0, cur }
-    }
-}
 
 impl<K: Index> Extend<K> for IndexSet<K> {
     fn extend<I: IntoIterator<Item = K>>(&mut self, iter: I) {

@@ -626,6 +626,20 @@ pub struct DebugBinding {
     pub cells: Vec<CellId>,
 }
 
+/// A parameter that lives in one cell for the whole function.
+///
+/// The lifter makes one when a closure captures a parameter inside a loop
+/// that starts at the first instruction. The entry block is that loop's
+/// header and runs once per iteration, so the cell opens with the function
+/// itself, before the entry block runs.
+#[derive(Debug, Clone, Copy)]
+pub struct ParamCell {
+    /// Cell that holds the parameter.
+    pub cell: CellId,
+    /// Parameter that the cell starts with.
+    pub param: ValueId,
+}
+
 /// A lifted function.
 #[derive(Debug, Clone)]
 pub struct Function {
@@ -641,6 +655,8 @@ pub struct Function {
     pub params: Vec<ValueId>,
     /// The entry edge of this function.
     pub entry: Edge,
+    /// Parameter cells opened before the entry block runs.
+    pub param_cells: Vec<ParamCell>,
     /// Whether the function accepts variadic arguments.
     pub is_vararg: bool,
     /// Declared upvalue cells in slot order.
@@ -753,6 +769,7 @@ impl Function {
             let mut open: HashSet<CellId> = idoms
                 .dominators(block_id)
                 .flat_map(|dominator| opens[dominator].iter().copied())
+                .chain(self.param_cells.iter().map(|param_cell| param_cell.cell))
                 .collect();
             let instrs = &self.cfg[block_id].instrs;
             for (index, instr) in instrs.iter().enumerate() {

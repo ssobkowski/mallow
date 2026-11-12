@@ -202,6 +202,10 @@ impl UseFacts {
         for binding in &function.bindings {
             facts.pinned_values.extend(binding.values.iter().copied());
         }
+        for param_cell in &function.param_cells {
+            *facts.value_uses.entry(param_cell.param).or_default() += 1;
+            facts.pinned_values.insert(param_cell.param);
+        }
 
         for block in function.cfg.items() {
             for instr in &block.instrs {

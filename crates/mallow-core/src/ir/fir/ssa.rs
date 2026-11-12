@@ -207,7 +207,12 @@ impl<'g, G: GraphView<Node = usize>> Ssa<'g, G> {
             return phi;
         }
 
-        if predecessors.len() == 1 {
+        // The entry block is also entered by the function itself. When it
+        // heads a loop with one latch, that latch is its only predecessor, and
+        // every block of the loop has one predecessor. Reading through the
+        // latch would walk that cycle forever, so the entry block always gets
+        // a Phi, which also takes the entry value as an input.
+        if predecessors.len() == 1 && block != self.graph.entry() {
             let value = self.read_reg(predecessors[0], reg);
             self.write_reg(block, reg, value);
             return value;
