@@ -629,6 +629,11 @@ impl Classifier<'_> {
 ///
 /// The body is found by walking predecessors back from `latch` until
 /// `header` is reached.
+///
+/// A `for` loop whose prep block is in the body is nested in the loop. A
+/// `for` body that always returns never leads back to the latch, so the walk
+/// also goes on from the header of every such `for` loop. The walk back from
+/// that header then takes in the loops it heads.
 fn natural_loop_body(graph: &RegionGraph, header: usize, latch: usize) -> IndexSet<usize> {
     let mut body = IndexSet::default();
     body.insert(header);
@@ -637,6 +642,11 @@ fn natural_loop_body(graph: &RegionGraph, header: usize, latch: usize) -> IndexS
     while let Some(node) = stack.pop() {
         if body.insert(node) {
             stack.extend(graph.predecessors(node));
+            if let BlockExit::NumericFor { body_edge, .. }
+            | BlockExit::GenericFor { body_edge, .. } = &graph[node].exit
+            {
+                stack.push(body_edge.target);
+            }
         }
     }
 

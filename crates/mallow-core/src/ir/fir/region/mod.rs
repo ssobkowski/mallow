@@ -643,7 +643,15 @@ impl<'f, 'd> Structurer<'f, 'd> {
         let mut visited = IndexSet::default();
         let mut current = scope.entry;
 
-        while scope.owns(current) {
+        // The body of an infinite loop starts at its header, which is also
+        // the continue point. Coming back to it ends the body.
+        let continues_at = |block: usize, visited: &IndexSet<usize>| {
+            scope.owns(block)
+                && !(visited.contains(block)
+                    && scope.current_loop.is_some_and(|lp| lp.is_continue(block)))
+        };
+
+        while continues_at(current, &visited) {
             trace.line(1, format_args!("visit block {}", current));
             ensure!(
                 visited.insert(current),
@@ -716,7 +724,7 @@ impl<'f, 'd> Structurer<'f, 'd> {
             }
         }
 
-        if scope.owns(current) {
+        if continues_at(current, &visited) {
             trace.line(1, format_args!("stopped at block {}", current));
         } else {
             trace.line(1, format_args!("leaves to block {}", current));
