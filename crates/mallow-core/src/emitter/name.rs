@@ -23,7 +23,6 @@ pub(crate) enum LocalRole {
 
 /// Returns the precedence used when several syntax roles share one identity.
 impl LocalRole {
-    #[inline]
     pub const fn priority(&self) -> usize {
         match self {
             Self::Parameter => 4,
@@ -33,10 +32,16 @@ impl LocalRole {
             Self::Value => 0,
         }
     }
+
+    /// Returns whether Luau syntax declares this binding, which means it
+    /// always needs a name.
+    pub const fn is_declared_by_syntax(&self) -> bool {
+        matches!(self, Self::Parameter | Self::LoopVariable)
+    }
 }
 
 /// The NIR identity represented by one source binding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum LocalSource {
     /// A source-representable NIR local.
     Local(LocalId),
@@ -48,6 +53,7 @@ pub(crate) enum LocalSource {
 
 /// Read-only information available while suggesting a local name.
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 pub(crate) struct LocalNameCtx<'a> {
     /// Identity represented by the source binding.
     pub(crate) source: LocalSource,

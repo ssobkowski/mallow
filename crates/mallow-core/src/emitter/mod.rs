@@ -3,8 +3,8 @@ mod plan;
 mod storage;
 
 use anyhow::{Context, Result, bail, ensure};
-use name::{Namer, PlainNamer};
-use plan::{BindingKey, FunctionPlan};
+use name::{LocalSource, Namer, PlainNamer};
+use plan::FunctionPlan;
 use smol_str::SmolStr;
 use storage::Storage;
 
@@ -405,7 +405,7 @@ impl<'f, 'n, N: Namer> FunctionEmitter<'f, 'n, N> {
                     nir::Place::Local(local) => {
                         if self
                             .plan
-                            .claim_declaration(BindingKey::Local(*local), scope)
+                            .claim_declaration(LocalSource::Local(*local), scope)
                             && let Some(name) = self.plan.local(*local)?.name().cloned()
                         {
                             Slot::Fresh((name, self.type_of_local(*local)))
@@ -414,7 +414,7 @@ impl<'f, 'n, N: Namer> FunctionEmitter<'f, 'n, N> {
                         }
                     }
                     nir::Place::Cell(cell) => {
-                        if self.plan.claim_declaration(BindingKey::Cell(*cell), scope)
+                        if self.plan.claim_declaration(LocalSource::Cell(*cell), scope)
                             && let Some(name) = self.plan.cell(*cell)?.name().cloned()
                         {
                             Slot::Fresh((name, self.type_of_cell(*cell)))
@@ -478,7 +478,7 @@ impl<'f, 'n, N: Namer> FunctionEmitter<'f, 'n, N> {
                 nir::Place::Local(local) => {
                     let declaration = self
                         .plan
-                        .claim_declaration(BindingKey::Local(*local), scope);
+                        .claim_declaration(LocalSource::Local(*local), scope);
                     if !declaration && let Some((op, rhs)) = compound_binding(target, value) {
                         out.push(ast::Stmt::CompoundAssignment {
                             lhs: self.plan.local(*local)?.expr(),
@@ -492,7 +492,7 @@ impl<'f, 'n, N: Namer> FunctionEmitter<'f, 'n, N> {
                     }
                 }
                 nir::Place::Cell(cell) => {
-                    let declaration = self.plan.claim_declaration(BindingKey::Cell(*cell), scope);
+                    let declaration = self.plan.claim_declaration(LocalSource::Cell(*cell), scope);
                     if !declaration && let Some((op, rhs)) = compound_binding(target, value) {
                         out.push(ast::Stmt::CompoundAssignment {
                             lhs: self.plan.cell(*cell)?.expr(),
@@ -529,7 +529,9 @@ impl<'f, 'n, N: Namer> FunctionEmitter<'f, 'n, N> {
                     text: "the following code preserves a value pack that cannot be represented"
                         .to_string(),
                 });
-                let declaration = self.plan.claim_declaration(BindingKey::Pack(*local), scope);
+                let declaration = self
+                    .plan
+                    .claim_declaration(LocalSource::Pack(*local), scope);
                 self.bind_storage(self.plan.pack(*local)?, packed, declaration, None, out);
             }
             nir::Stmt::Eval { value } => self.eval_pack(value, out)?,
@@ -562,21 +564,33 @@ impl<'f, 'n, N: Namer> FunctionEmitter<'f, 'n, N> {
         ty: Option<ast::Type>,
         out: &mut Vec<ast::Stmt>,
     ) {
-        if declaration && let Some(name) = storage.name() {
-            let ty = match (&value, ty) {
-                (ast::Expr::Literal(ast::Literal::Nil), Some(ty)) if !type_accepts_nil(&ty) => None,
-                (_, ty) => ty,
-            };
-            out.push(ast::Stmt::LocalDeclaration {
-                names: vec![ast::Typed::maybe(name.clone(), ty)],
-                values: vec![value],
-            });
-        } else {
-            out.push(ast::Stmt::Assignment {
+        let name = storage.name().filter(|_| declaration);
+        let stmt = match (name, value) {
+            (Some(name), ast::Expr::AnonymousFunction { params, body }) => {
+                ast::Stmt::LocalFunction {
+                    name: name.clone(),
+                    params,
+                    body,
+                }
+            }
+            (Some(name), value) => {
+                let ty = match (&value, ty) {
+                    (ast::Expr::Literal(ast::Literal::Nil), Some(ty)) if !type_accepts_nil(&ty) => {
+                        None
+                    }
+                    (_, ty) => ty,
+                };
+                ast::Stmt::LocalDeclaration {
+                    names: vec![ast::Typed::maybe(name.clone(), ty)],
+                    values: vec![value],
+                }
+            }
+            (None, value) => ast::Stmt::Assignment {
                 lhs: vec![storage.expr()],
                 rhs: vec![value],
-            });
-        }
+            },
+        };
+        out.push(stmt);
     }
 
     /// Lifts a table list write while preserving open-pack length.

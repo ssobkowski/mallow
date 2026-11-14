@@ -12,14 +12,6 @@ use crate::ir::nir::{self, LocalId, PackLocalId};
 /// Maximum number of active Luau locals accepted by the compiler.
 const SOURCE_LOCAL_LIMIT: usize = 200;
 
-/// Identity of one binding that may need source storage.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum BindingKey {
-    Local(LocalId),
-    Cell(CellId),
-    Pack(PackLocalId),
-}
-
 /// How one named binding enters its source scope.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Declaration {
@@ -30,7 +22,7 @@ enum Declaration {
 
 /// One binding assigned to its declaration scope.
 struct BindingFact<'a> {
-    key: BindingKey,
+    key: LocalSource,
     role: LocalRole,
     value: Option<&'a nir::Expr>,
     declaration: Declaration,
@@ -40,17 +32,13 @@ struct BindingFact<'a> {
 impl BindingFact<'_> {
     /// Returns whether Luau syntax requires this binding to be named.
     fn must_be_named(&self) -> bool {
-        matches!(self.role, LocalRole::Parameter | LocalRole::LoopVariable)
+        self.role.is_declared_by_syntax()
     }
 
     /// Builds the context passed to the configured namer.
     fn name_context(&self) -> LocalNameCtx<'_> {
         LocalNameCtx {
-            source: match self.key {
-                BindingKey::Local(local) => LocalSource::Local(local),
-                BindingKey::Cell(cell) => LocalSource::Cell(cell),
-                BindingKey::Pack(pack) => LocalSource::Pack(pack),
-            },
+            source: self.key,
             role: self.role,
             value: self.value,
         }
@@ -69,7 +57,7 @@ pub(crate) struct ScopePlan {
     /// Spill table declared by the scope, when one is needed.
     pub(crate) spill_table: Option<Identifier>,
     /// Bindings that must exist before the first statement.
-    pub(crate) prefix_bindings: Vec<BindingKey>,
+    pub(crate) prefix_bindings: Vec<LocalSource>,
 }
 
 /// Complete storage and naming plan for one NIR function.
@@ -77,7 +65,7 @@ pub(crate) struct FunctionPlan {
     locals: IndexMap<LocalId, Storage>,
     cells: IndexMap<CellId, Storage>,
     packs: IndexMap<PackLocalId, Storage>,
-    inline_declarations: HashMap<BindingKey, usize>,
+    inline_declarations: HashMap<LocalSource, usize>,
     scopes: Vec<ScopePlan>,
     /// Identifier namespace retained for emitter-generated helper bindings.
     pub(crate) names: Names,
@@ -221,18 +209,18 @@ impl FunctionPlan {
     }
 
     /// Returns storage for one planned binding.
-    pub(crate) fn binding(&self, key: BindingKey) -> Result<&Storage> {
+    pub(crate) fn binding(&self, key: LocalSource) -> Result<&Storage> {
         match key {
-            BindingKey::Local(local) => self.local(local),
-            BindingKey::Cell(cell) => self.cell(cell),
-            BindingKey::Pack(pack) => self.pack(pack),
+            LocalSource::Local(local) => self.local(local),
+            LocalSource::Cell(cell) => self.cell(cell),
+            LocalSource::Pack(pack) => self.pack(pack),
         }
     }
 
     /// Claims one pending declaration in the given source scope.
     ///
     /// Returns whether the declaration was claimed.
-    pub(crate) fn claim_declaration(&mut self, key: BindingKey, scope: usize) -> bool {
+    pub(crate) fn claim_declaration(&mut self, key: LocalSource, scope: usize) -> bool {
         if self.inline_declarations.get(&key) != Some(&scope) {
             return false;
         }
@@ -250,20 +238,20 @@ impl FunctionPlan {
 
 /// Stores one planned location in its identity map.
 fn insert_storage(
-    key: BindingKey,
+    key: LocalSource,
     storage: Storage,
     locals: &mut IndexMap<LocalId, Storage>,
     cells: &mut IndexMap<CellId, Storage>,
     packs: &mut IndexMap<PackLocalId, Storage>,
 ) {
     match key {
-        BindingKey::Local(local) => {
+        LocalSource::Local(local) => {
             locals.insert(local, storage);
         }
-        BindingKey::Cell(cell) => {
+        LocalSource::Cell(cell) => {
             cells.insert(cell, storage);
         }
-        BindingKey::Pack(pack) => {
+        LocalSource::Pack(pack) => {
             packs.insert(pack, storage);
         }
     }
@@ -274,6 +262,24 @@ fn insert_storage(
 struct Access {
     scope: usize,
     kind: AccessKind,
+}
+
+impl Access {
+    /// Builds a read of a binding in `scope`.
+    fn read(scope: usize) -> Self {
+        Self {
+            scope,
+            kind: AccessKind::Read,
+        }
+    }
+
+    /// Builds a write of a binding in `scope`.
+    fn write(scope: usize) -> Self {
+        Self {
+            scope,
+            kind: AccessKind::Write,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -294,7 +300,7 @@ struct BindingData<'a> {
 /// Collects declaration scopes from every read and write.
 struct BindingCollector<'a> {
     scopes: Vec<ScopeFacts<'a>>,
-    bindings: HashMap<BindingKey, BindingData<'a>>,
+    bindings: HashMap<LocalSource, BindingData<'a>>,
     inherited_cells: &'a IndexMap<CellId, Storage>,
     cell_locals: &'a IndexMap<CellId, LocalId>,
     next_order: usize,
@@ -318,11 +324,8 @@ impl<'a> BindingCollector<'a> {
         };
         for &parameter in &function.params {
             collector.touch(
-                BindingKey::Local(parameter),
-                Access {
-                    scope: 0,
-                    kind: AccessKind::Read,
-                },
+                LocalSource::Local(parameter),
+                Access::read(0),
                 LocalRole::Parameter,
                 None,
             );
@@ -331,8 +334,7 @@ impl<'a> BindingCollector<'a> {
         collector.region(&function.body, 0);
 
         for (key, data) in collector.bindings {
-            let declaration = if matches!(data.role, LocalRole::Parameter | LocalRole::LoopVariable)
-            {
+            let declaration = if data.role.is_declared_by_syntax() {
                 Declaration::Syntax
             } else if data.first.scope == data.scope && data.first.kind == AccessKind::Write {
                 Declaration::Inline(data.scope)
@@ -353,15 +355,15 @@ impl<'a> BindingCollector<'a> {
     /// Records one source access and extends its declaration scope as needed.
     fn touch(
         &mut self,
-        key: BindingKey,
+        key: LocalSource,
         access: Access,
         role: LocalRole,
         value: Option<&'a nir::Expr>,
     ) {
         let key = match key {
-            BindingKey::Cell(cell) if self.inherited_cells.contains_key(cell) => return,
-            BindingKey::Cell(cell) if self.cell_locals.contains_key(cell) => {
-                BindingKey::Local(self.cell_locals[&cell])
+            LocalSource::Cell(cell) if self.inherited_cells.contains_key(cell) => return,
+            LocalSource::Cell(cell) if self.cell_locals.contains_key(cell) => {
+                LocalSource::Local(self.cell_locals[&cell])
             }
             key => key,
         };
@@ -443,11 +445,8 @@ impl<'a> BindingCollector<'a> {
                 self.expr(step, scope);
                 let body_scope = self.push_scope(scope);
                 self.touch(
-                    BindingKey::Local(*variable),
-                    Access {
-                        scope: body_scope,
-                        kind: AccessKind::Write,
-                    },
+                    LocalSource::Local(*variable),
+                    Access::write(body_scope),
                     LocalRole::LoopVariable,
                     None,
                 );
@@ -464,11 +463,8 @@ impl<'a> BindingCollector<'a> {
                 let body_scope = self.push_scope(scope);
                 for &variable in variables {
                     self.touch(
-                        BindingKey::Local(variable),
-                        Access {
-                            scope: body_scope,
-                            kind: AccessKind::Write,
-                        },
+                        LocalSource::Local(variable),
+                        Access::write(body_scope),
                         LocalRole::LoopVariable,
                         None,
                     );
@@ -486,66 +482,25 @@ impl<'a> BindingCollector<'a> {
             match stmt {
                 nir::Stmt::Bind { target, value, .. } => {
                     self.place(target, scope);
-                    self.expr(value, scope);
-                    match target {
-                        nir::Place::Local(local) => self.touch(
-                            BindingKey::Local(*local),
-                            Access {
-                                scope,
-                                kind: AccessKind::Write,
-                            },
-                            LocalRole::Value,
-                            Some(value),
-                        ),
-                        nir::Place::Cell(cell) => self.touch(
-                            BindingKey::Cell(*cell),
-                            Access {
-                                scope,
-                                kind: AccessKind::Write,
-                            },
-                            LocalRole::Cell,
-                            Some(value),
-                        ),
-                        nir::Place::Global(_) | nir::Place::Table { .. } => {}
-                        nir::Place::Discard => {}
+                    if captures_target(value, target) {
+                        self.bind_target(target, Some(value), scope);
+                        self.expr(value, scope);
+                    } else {
+                        self.expr(value, scope);
+                        self.bind_target(target, Some(value), scope);
                     }
                 }
                 nir::Stmt::BindMany { targets, values } => {
                     self.pack_expr(values, scope);
                     for target in targets {
-                        match target {
-                            nir::Place::Local(local) => self.touch(
-                                BindingKey::Local(*local),
-                                Access {
-                                    scope,
-                                    kind: AccessKind::Write,
-                                },
-                                LocalRole::Value,
-                                None,
-                            ),
-                            nir::Place::Cell(cell) => self.touch(
-                                BindingKey::Cell(*cell),
-                                Access {
-                                    scope,
-                                    kind: AccessKind::Write,
-                                },
-                                LocalRole::Cell,
-                                None,
-                            ),
-                            nir::Place::Global(_)
-                            | nir::Place::Table { .. }
-                            | nir::Place::Discard => {}
-                        }
+                        self.bind_target(target, None, scope);
                     }
                 }
                 nir::Stmt::BindPack { local, value } => {
                     self.pack_expr(value, scope);
                     self.touch(
-                        BindingKey::Pack(*local),
-                        Access {
-                            scope,
-                            kind: AccessKind::Write,
-                        },
+                        LocalSource::Pack(*local),
+                        Access::write(scope),
                         LocalRole::Pack,
                         None,
                     );
@@ -554,11 +509,8 @@ impl<'a> BindingCollector<'a> {
                 nir::Stmt::OpenCell { cell, value, .. } => {
                     self.expr(value, scope);
                     self.touch(
-                        BindingKey::Cell(*cell),
-                        Access {
-                            scope,
-                            kind: AccessKind::Write,
-                        },
+                        LocalSource::Cell(*cell),
+                        Access::write(scope),
                         LocalRole::Cell,
                         Some(value),
                     );
@@ -568,6 +520,21 @@ impl<'a> BindingCollector<'a> {
                     self.pack_expr(values, scope);
                 }
             }
+        }
+    }
+
+    /// Records a write to `target`. `value` should be `Some` if the write is to
+    /// exactly one value.
+    fn bind_target(&mut self, target: &'a nir::Place, value: Option<&'a nir::Expr>, scope: usize) {
+        let access = Access::write(scope);
+        match target {
+            nir::Place::Local(local) => {
+                self.touch(LocalSource::Local(*local), access, LocalRole::Value, value)
+            }
+            nir::Place::Cell(cell) => {
+                self.touch(LocalSource::Cell(*cell), access, LocalRole::Cell, value)
+            }
+            nir::Place::Global(_) | nir::Place::Table { .. } | nir::Place::Discard => {}
         }
     }
 
@@ -583,11 +550,8 @@ impl<'a> BindingCollector<'a> {
     fn expr(&mut self, expr: &'a nir::Expr, scope: usize) {
         match expr {
             nir::Expr::Local(local) => self.touch(
-                BindingKey::Local(*local),
-                Access {
-                    scope,
-                    kind: AccessKind::Read,
-                },
+                LocalSource::Local(*local),
+                Access::read(scope),
                 LocalRole::Value,
                 None,
             ),
@@ -595,20 +559,14 @@ impl<'a> BindingCollector<'a> {
                 for capture in captures {
                     match capture {
                         nir::Capture::Copy(local) => self.touch(
-                            BindingKey::Local(*local),
-                            Access {
-                                scope,
-                                kind: AccessKind::Read,
-                            },
+                            LocalSource::Local(*local),
+                            Access::read(scope),
                             LocalRole::Value,
                             None,
                         ),
                         nir::Capture::Share(cell) => self.touch(
-                            BindingKey::Cell(*cell),
-                            Access {
-                                scope,
-                                kind: AccessKind::Read,
-                            },
+                            LocalSource::Cell(*cell),
+                            Access::read(scope),
                             LocalRole::Cell,
                             None,
                         ),
@@ -658,11 +616,8 @@ impl<'a> BindingCollector<'a> {
             }
             nir::Expr::Project { pack, .. } => self.pack_expr(pack, scope),
             nir::Expr::LoadCell(cell) => self.touch(
-                BindingKey::Cell(*cell),
-                Access {
-                    scope,
-                    kind: AccessKind::Read,
-                },
+                LocalSource::Cell(*cell),
+                Access::read(scope),
                 LocalRole::Cell,
                 None,
             ),
@@ -674,11 +629,8 @@ impl<'a> BindingCollector<'a> {
     fn pack_expr(&mut self, pack: &'a nir::PackExpr, scope: usize) {
         match pack {
             nir::PackExpr::Local(local) => self.touch(
-                BindingKey::Pack(*local),
-                Access {
-                    scope,
-                    kind: AccessKind::Read,
-                },
+                LocalSource::Pack(*local),
+                Access::read(scope),
                 LocalRole::Pack,
                 None,
             ),
@@ -701,6 +653,18 @@ impl<'a> BindingCollector<'a> {
             nir::PackExpr::VarArgs => {}
         }
     }
+}
+
+/// Returns whether `value` is a closure that captures `target` itself.
+fn captures_target(value: &nir::Expr, target: &nir::Place) -> bool {
+    let nir::Expr::Closure { captures, .. } = value else {
+        return false;
+    };
+    captures.iter().any(|capture| match (capture, target) {
+        (nir::Capture::Copy(captured), nir::Place::Local(local)) => captured == local,
+        (nir::Capture::Share(captured), nir::Place::Cell(cell)) => captured == cell,
+        _ => false,
+    })
 }
 
 /// Returns the nearest source scope containing both inputs.
