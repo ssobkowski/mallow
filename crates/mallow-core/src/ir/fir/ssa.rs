@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use id_arena::Arena;
 
 use super::{Value, ValueId};
-use crate::collections::{HashMap, IndexMap};
+use crate::collections::{IndexMap, IndexSet};
 use crate::ir::graph::GraphView;
 
 /// One value flowing into a [`Phi`].
@@ -33,6 +33,22 @@ impl Input {
     }
 }
 
+/// How far the inputs of a Phi have been read.
+enum Inputs {
+    /// The register to read from every predecessor once they are all filled.
+    Pending(u8),
+    /// The values read from the edges into the block.
+    Read(Vec<Input>),
+}
+
+/// A Phi while SSA is under construction.
+struct PendingPhi {
+    /// Block that takes the Phi as a parameter.
+    block: usize,
+    /// The inputs of the Phi.
+    inputs: Inputs,
+}
+
 /// Builds immutable value versions for physical registers.
 pub struct Ssa<'g, G> {
     /// Register versions stored as contiguous block rows.
@@ -47,16 +63,12 @@ pub struct Ssa<'g, G> {
     values: Arena<Value>,
     /// Trivial Phi values mapped to their surviving values.
     aliases: IndexMap<ValueId, ValueId>,
+    /// Every Phi that has not been removed as trivial.
+    phis: IndexMap<ValueId, PendingPhi>,
     /// Phi values that read each value.
     phi_uses: IndexMap<ValueId, BTreeSet<ValueId>>,
-    /// Block containing each Phi value.
-    phi_to_block: IndexMap<ValueId, usize>,
-    /// Predecessor inputs read by each Phi value.
-    phi_to_inputs: IndexMap<ValueId, Vec<Input>>,
     /// Whether each block has received all local writes.
-    filled_blocks: Box<[bool]>,
-    /// Phi values waiting for predecessor blocks to be filled.
-    incomplete_phis: HashMap<usize, Vec<(u8, ValueId)>>,
+    filled_blocks: IndexSet<usize>,
 }
 
 impl<'g, G: GraphView<Node = usize>> Ssa<'g, G> {
@@ -75,11 +87,9 @@ impl<'g, G: GraphView<Node = usize>> Ssa<'g, G> {
             graph,
             values: Arena::new(),
             aliases: IndexMap::default(),
+            phis: IndexMap::default(),
             phi_uses: IndexMap::default(),
-            phi_to_block: IndexMap::default(),
-            phi_to_inputs: IndexMap::default(),
-            filled_blocks: vec![false; block_count].into_boxed_slice(),
-            incomplete_phis: HashMap::default(),
+            filled_blocks: IndexSet::with_capacity(block_count),
         }
     }
 
@@ -114,7 +124,7 @@ impl<'g, G: GraphView<Node = usize>> Ssa<'g, G> {
 
     /// Marks one block complete for sealed SSA construction.
     pub fn mark_filled(&mut self, block: usize) {
-        self.filled_blocks[block] = true;
+        self.filled_blocks.insert(block);
     }
 
     /// Completes SSA.
@@ -130,20 +140,25 @@ impl<'g, G: GraphView<Node = usize>> Ssa<'g, G> {
     pub fn finish(mut self) -> (Arena<Value>, IndexMap<ValueId, ValueId>, Vec<Phi>) {
         self.seal_blocks();
         self.remove_remaining_trivial_phis();
-        let mut phis: Vec<_> = std::mem::take(&mut self.phi_to_inputs)
+        let mut phis: Vec<_> = std::mem::take(&mut self.phis)
             .into_iter()
-            .map(|(value, inputs)| Phi {
-                block: self.phi_to_block[&value],
-                value,
-                inputs: inputs
-                    .into_iter()
-                    .map(|input| match input {
-                        Input::Entry(input) => Input::Entry(self.resolve(input)),
-                        Input::Predecessor(predecessor, input) => {
-                            Input::Predecessor(predecessor, self.resolve(input))
-                        }
-                    })
-                    .collect(),
+            .map(|(value, state)| {
+                let Inputs::Read(inputs) = state.inputs else {
+                    unreachable!("every Phi is sealed");
+                };
+                Phi {
+                    block: state.block,
+                    value,
+                    inputs: inputs
+                        .into_iter()
+                        .map(|input| match input {
+                            Input::Entry(input) => Input::Entry(self.resolve(input)),
+                            Input::Predecessor(predecessor, input) => {
+                                Input::Predecessor(predecessor, self.resolve(input))
+                            }
+                        })
+                        .collect(),
+                }
             })
             .collect();
         phis.sort_by_key(|phi| (phi.block, phi.value));
@@ -185,16 +200,10 @@ impl<'g, G: GraphView<Node = usize>> Ssa<'g, G> {
 
         if predecessors
             .iter()
-            .any(|&predecessor| !self.filled_blocks[predecessor])
+            .any(|&predecessor| !self.filled_blocks.contains(predecessor))
         {
-            let phi = self.alloc();
-            self.write_reg(block, reg, phi);
-            self.phi_to_block.insert(phi, block);
-            self.incomplete_phis
-                .entry(block)
-                .or_default()
-                .push((reg, phi));
-            return phi;
+            // The Phi stays pending until `seal_blocks` reads its inputs.
+            return self.alloc_phi(block, reg);
         }
 
         // The entry block is also entered by the function itself. When it
@@ -208,9 +217,29 @@ impl<'g, G: GraphView<Node = usize>> Ssa<'g, G> {
             return value;
         }
 
+        let phi = self.alloc_phi(block, reg);
+        self.seal_phi(phi, block, reg)
+    }
+
+    /// Allocates a Phi for one register in one block, with its inputs pending.
+    fn alloc_phi(&mut self, block: usize, reg: u8) -> ValueId {
         let phi = self.alloc();
         self.write_reg(block, reg, phi);
-        self.phi_to_block.insert(phi, block);
+        self.phis.insert(
+            phi,
+            PendingPhi {
+                block,
+                inputs: Inputs::Pending(reg),
+            },
+        );
+        phi
+    }
+
+    /// Reads the inputs of one pending Phi and removes the Phi when it is
+    /// trivial.
+    ///
+    /// Returns the surviving value.
+    fn seal_phi(&mut self, phi: ValueId, block: usize, reg: u8) -> ValueId {
         let inputs = self.read_inputs(block, reg);
         self.record_inputs(phi, inputs);
         self.remove_trivial_phi(phi)
@@ -242,12 +271,18 @@ impl<'g, G: GraphView<Node = usize>> Ssa<'g, G> {
                 .or_default()
                 .insert(phi);
         }
-        self.phi_to_inputs.insert(phi, inputs);
+        self.phis.get_mut(phi).expect("Phi is allocated").inputs = Inputs::Read(inputs);
     }
 
     /// Removes one trivial Phi and revisits dependent Phi values.
     fn remove_trivial_phi(&mut self, phi: ValueId) -> ValueId {
-        let Some(inputs) = self.phi_to_inputs.get(phi) else {
+        // A pending Phi stays until its inputs are read. A removed Phi
+        // resolves to its replacement.
+        let Some(PendingPhi {
+            inputs: Inputs::Read(inputs),
+            ..
+        }) = self.phis.get(phi)
+        else {
             return self.resolve(phi);
         };
 
@@ -264,8 +299,7 @@ impl<'g, G: GraphView<Node = usize>> Ssa<'g, G> {
         }
 
         let replacement = same.unwrap_or_else(|| self.alloc());
-        self.phi_to_inputs.remove(phi);
-        self.phi_to_block.remove(phi);
+        self.phis.remove(phi);
         self.aliases.insert(phi, replacement);
 
         if let Some(uses) = self.phi_uses.remove(phi) {
@@ -286,8 +320,7 @@ impl<'g, G: GraphView<Node = usize>> Ssa<'g, G> {
 
     /// Revisits every surviving Phi after incomplete Phi values are sealed.
     fn remove_remaining_trivial_phis(&mut self) {
-        let mut phis: Vec<_> = self.phi_to_inputs.keys().copied().collect();
-        phis.sort_unstable();
+        let phis: Vec<_> = self.phis.keys().copied().collect();
         for phi in phis {
             if !self.aliases.contains_key(phi) {
                 self.remove_trivial_phi(phi);
@@ -297,12 +330,17 @@ impl<'g, G: GraphView<Node = usize>> Ssa<'g, G> {
 
     /// Completes Phi values created before all predecessors were filled.
     fn seal_blocks(&mut self) {
-        for (block, phis) in std::mem::take(&mut self.incomplete_phis) {
-            for (reg, phi) in phis {
-                let inputs = self.read_inputs(block, reg);
-                self.record_inputs(phi, inputs);
-                self.remove_trivial_phi(phi);
-            }
+        let pending: Vec<_> = self
+            .phis
+            .iter()
+            .filter_map(|(&phi, state)| match state.inputs {
+                Inputs::Pending(reg) => Some((phi, state.block, reg)),
+                Inputs::Read(_) => None,
+            })
+            .collect();
+
+        for (phi, block, reg) in pending {
+            self.seal_phi(phi, block, reg);
         }
     }
 }

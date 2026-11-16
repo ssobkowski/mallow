@@ -519,6 +519,13 @@ impl<K: Index, V> IndexMap<K, V> {
             .map(|(_, value)| value)
     }
 
+    pub(crate) fn get_mut(&mut self, key: impl Index) -> Option<&mut V> {
+        self.slots
+            .get_mut(key.index())?
+            .as_mut()
+            .map(|(_, value)| value)
+    }
+
     pub(crate) fn contains_key(&self, key: impl Index) -> bool {
         self.get(key).is_some()
     }
