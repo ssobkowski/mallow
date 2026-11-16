@@ -3,7 +3,7 @@
 use std::fmt;
 
 use mallow_core::ast::{Expr, Identifier};
-use mallow_core::{Index, IndexSet};
+use mallow_core::collections::{Index, IndexSet};
 
 /// A handle to one [`Binding`] in [`Scopes`].
 ///

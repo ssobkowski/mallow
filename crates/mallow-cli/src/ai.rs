@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
-use mallow_core::{DecompiledSource, LUAU_KEYWORDS, RenameReport};
+use mallow_core::DecompiledSource;
+use mallow_core::common::LUAU_KEYWORDS;
+use mallow_core::rename::RenameReport;
 use reqwest::blocking::Client;
 use reqwest::header::CONTENT_TYPE;
 use serde_json::{Value, json};

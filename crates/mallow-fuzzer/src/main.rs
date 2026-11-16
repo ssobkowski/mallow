@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
-use mallow_core::{DecompileOptions, Diagnostics};
+use mallow_core::DecompileOptions;
+use mallow_core::logging::Diagnostics;
 use mallow_fuzzer::harness::{Harness, Outcome};
 use mallow_fuzzer::{Config, Weights, generate_source};
 use mallow_luau_toolchain::{LuauSelector, Manager};

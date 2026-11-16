@@ -24,7 +24,7 @@ serde_json = { workspace = true, optional = true }
 
 [features]
 default = []
-ai = ["dep:reqwest", "dep:serde_json"]
+ai = ["mallow-core/ai", "dep:reqwest", "dep:serde_json"]
 luau-toolchain = ["dep:mallow-luau-toolchain"]
 profile = ["dep:tracing-chrome"]
 visualize = ["mallow-core/visualize"]

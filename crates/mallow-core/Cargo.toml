@@ -27,6 +27,7 @@ criterion = "0.8.2"
 
 [features]
 default = []
+ai = []
 visualize = ["dep:serde", "dep:serde_json"]
 
 [[test]]

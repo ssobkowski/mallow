@@ -15,9 +15,10 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 #[cfg(feature = "ai")]
 use mallow_core::decompile_source;
+use mallow_core::logging::{Diagnostics, LogLevel, LogTarget, ProtoSelector};
 use mallow_core::{
-    DEFAULT_MAX_PASS_ITERATIONS, DecompileOptions, Diagnostics, EmitMode, LogLevel, LogTarget,
-    ProtoSelector, decompile_bytecode_into, disassemble_bytecode_with_diagnostics,
+    DEFAULT_MAX_PASS_ITERATIONS, DecompileOptions, EmitMode, decompile_bytecode_into,
+    disassemble_bytecode_with_diagnostics,
 };
 
 use crate::diagnostics::{CliLogLevel, CliLogTarget};

@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use clap::ValueEnum;
-use mallow_core::{DIAGNOSTIC_EVENT_TARGET, DiagnosticConfig, LogLevel, LogTarget};
+use mallow_core::logging::{DIAGNOSTIC_EVENT_TARGET, DiagnosticConfig, LogLevel, LogTarget};
 use tracing::field::Visit;
 use tracing::{Event, Subscriber};
 use tracing_subscriber::layer::{Context, SubscriberExt};

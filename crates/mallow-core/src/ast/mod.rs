@@ -1,3 +1,4 @@
+#[cfg(feature = "ai")]
 pub(crate) mod visitor;
 
 use smol_str::SmolStr;

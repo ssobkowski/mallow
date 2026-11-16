@@ -1,31 +1,29 @@
 pub mod ast;
 mod bytecode_types;
-mod collections;
-mod common;
+pub mod collections;
+pub mod common;
 mod disasm;
 mod emitter;
 mod il;
 mod ir;
-mod logging;
+pub mod logging;
 pub mod operator;
 pub mod printer;
-mod rename;
+#[cfg(feature = "ai")]
+pub mod rename;
 pub mod style;
 
 #[cfg(feature = "visualize")]
 mod visualize;
 
 use anyhow::{Result, ensure};
-pub use collections::{Index, IndexSet};
-pub use common::{ByteString, LUAU_KEYWORDS};
-pub use logging::{
-    DIAGNOSTIC_EVENT_TARGET, DiagnosticConfig, Diagnostics, LogLevel, LogTarget, ProtoSelector,
-};
-pub use rename::{RenameReport, SkippedRename};
+use logging::Diagnostics;
 
 use crate::disasm::Chunk;
 use crate::ir::{Unit, fir};
 use crate::logging::{LogLevel as DiagnosticLevel, LogTarget as DiagnosticTarget};
+#[cfg(feature = "ai")]
+use crate::rename::RenameReport;
 use crate::style::StyledWrite;
 
 /// Output form produced by bytecode decompilation.
@@ -244,14 +242,13 @@ pub struct DecompiledSource {
 impl DecompiledSource {
     /// Returns the decompiler-generated local names that `rename_locals` accepts,
     /// in no particular order.
+    #[cfg(feature = "ai")]
     pub fn local_names(&self) -> Vec<String> {
         rename::renamable_locals(&mut self.block.clone())
     }
 
     /// Renames decompiler-generated locals from `(old, new)` pairs.
-    ///
-    /// Invalid requests are skipped, and new names are suffixed when needed so a
-    /// rename never changes which variable any reference resolves to.
+    #[cfg(feature = "ai")]
     pub fn rename_locals<I, K, V>(&mut self, renames: I) -> RenameReport
     where
         I: IntoIterator<Item = (K, V)>,
