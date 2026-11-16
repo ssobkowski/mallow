@@ -2,20 +2,29 @@ use std::collections::BTreeSet;
 
 use id_arena::Arena;
 
-use super::{Block, Value, ValueId};
+use super::{Value, ValueId};
 use crate::collections::{HashMap, IndexMap};
-use crate::ir::fir::{ControlFlowGraph, Edge};
 use crate::ir::graph::GraphView;
 
-enum Input {
+/// One value flowing into a [`Phi`].
+pub enum Input {
     /// This value comes from the entry block (e.g. from a function param).
     Entry(ValueId),
     /// This value comes from a predecessor block.
     Predecessor(usize, ValueId),
 }
 
+/// A value that merges one register across the edges into its block.
+pub struct Phi {
+    /// Block that takes the value as a parameter.
+    pub block: usize,
+    /// The merged value.
+    pub value: ValueId,
+    /// Values the edges into the block pass for it.
+    pub inputs: Vec<Input>,
+}
+
 impl Input {
-    #[inline]
     fn value(&self) -> ValueId {
         match self {
             Input::Entry(value) => *value,
@@ -75,7 +84,6 @@ impl<'g, G: GraphView<Node = usize>> Ssa<'g, G> {
     }
 
     /// Allocates an immutable value identity.
-    #[inline]
     #[must_use]
     pub fn alloc(&mut self) -> ValueId {
         self.values.alloc(Value)
@@ -83,13 +91,11 @@ impl<'g, G: GraphView<Node = usize>> Ssa<'g, G> {
 
     /// Stores a register value at the entry block, without creating
     /// a "SSA Identity" for it yet.
-    #[inline]
     pub fn write_entry(&mut self, reg: u8, value: ValueId) {
         self.entry_registers[reg as usize] = Some(value);
     }
 
     /// Writes one register version in one block.
-    #[inline]
     pub fn write_reg(&mut self, block: usize, reg: u8, value: ValueId) {
         let index = self.register_index(block, reg);
         self.registers[index] = Some(value);
@@ -107,60 +113,45 @@ impl<'g, G: GraphView<Node = usize>> Ssa<'g, G> {
     }
 
     /// Marks one block complete for sealed SSA construction.
-    #[inline]
     pub fn mark_filled(&mut self, block: usize) {
         self.filled_blocks[block] = true;
     }
 
-    /// Completes SSA, updating the block edges.
+    /// Completes SSA.
     ///
     /// # Returns
     ///
     /// Returns a tuple of:
     /// - The values allocated during SSA construction.
     /// - The Phi value aliases.
-    /// - The function's entry edge.
+    /// - The surviving Phi values, ordered by block and then by value. Their
+    ///   inputs are resolved through the aliases.
     #[must_use]
-    pub fn finish(
-        mut self,
-        cfg: &mut ControlFlowGraph<Block>,
-    ) -> (Arena<Value>, IndexMap<ValueId, ValueId>, Edge) {
+    pub fn finish(mut self) -> (Arena<Value>, IndexMap<ValueId, ValueId>, Vec<Phi>) {
         self.seal_blocks();
         self.remove_remaining_trivial_phis();
         let mut phis: Vec<_> = std::mem::take(&mut self.phi_to_inputs)
             .into_iter()
-            .collect();
-        phis.sort_by_key(|(value, _)| (self.phi_to_block[value], *value));
-
-        let mut entry = Edge {
-            target: cfg.entry(),
-            params: Vec::new(),
-        };
-        for (out, inputs) in phis.into_iter() {
-            let block = self.phi_to_block[&out];
-            cfg[block].params.push(out);
-
-            for input in inputs {
-                match input {
-                    Input::Predecessor(predecessor, input) => {
-                        for edge in cfg[predecessor].exit.edges_mut() {
-                            if edge.target == block {
-                                edge.params.push(self.resolve(input));
-                            }
+            .map(|(value, inputs)| Phi {
+                block: self.phi_to_block[&value],
+                value,
+                inputs: inputs
+                    .into_iter()
+                    .map(|input| match input {
+                        Input::Entry(input) => Input::Entry(self.resolve(input)),
+                        Input::Predecessor(predecessor, input) => {
+                            Input::Predecessor(predecessor, self.resolve(input))
                         }
-                    }
-                    Input::Entry(input) => {
-                        entry.params.push(self.resolve(input));
-                    }
-                }
-            }
-        }
+                    })
+                    .collect(),
+            })
+            .collect();
+        phis.sort_by_key(|phi| (phi.block, phi.value));
 
-        (self.values, self.aliases, entry)
+        (self.values, self.aliases, phis)
     }
 
     /// Returns the flat state index for one register in one block.
-    #[inline]
     fn register_index(&self, block: usize, reg: u8) -> usize {
         assert!(block < self.graph.len(), "SSA block index out of range");
         let reg = reg as usize;
@@ -173,7 +164,6 @@ impl<'g, G: GraphView<Node = usize>> Ssa<'g, G> {
     }
 
     /// Resolves one value through trivial Phi aliases.
-    #[inline]
     fn resolve(&self, mut value: ValueId) -> ValueId {
         while let Some(&alias) = self.aliases.get(value) {
             value = alias;

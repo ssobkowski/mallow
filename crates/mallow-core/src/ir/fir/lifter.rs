@@ -6,7 +6,7 @@ use smallvec::{SmallVec, smallvec};
 use smol_str::{SmolStr, ToSmolStr};
 
 use super::cflow::{Cond, CondRhs, RawBlock, RawBlockExit, build_raw_from_proto};
-use super::ssa::Ssa;
+use super::ssa::{Input, Phi, Ssa};
 use super::{
     self as ir, Block, BlockExit, Capture, DebugBinding, Function, Pack, PackId, ParamCell, Value,
     ValueId,
@@ -466,7 +466,8 @@ impl<'c> FunctionLifter<'c> {
             (block, targets)
         }));
 
-        let (values, aliases, entry) = ssa.finish(&mut cfg);
+        let (values, aliases, phis) = ssa.finish();
+        let entry = bind_phis(&mut cfg, phis);
 
         let read = resolve_aliases(&mut cfg, &values, &aliases);
 
@@ -597,7 +598,7 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
         let (exit, outputs) = self.lift_exit()?;
 
         Ok(Block {
-            // Block params will be filled by ssa.finish()
+            // Block params will be filled by bind_phis()
             params: Vec::new(),
             outputs,
             instrs: self.emitted,
@@ -1673,6 +1674,34 @@ fn resolve_alias(mut value: ValueId, aliases: &IndexMap<ValueId, ValueId>) -> Va
         value = alias;
     }
     value
+}
+
+/// Adds each [`Phi`] to its block's params and passes its inputs along the
+/// edges into that block.
+///
+/// Returns the function's entry edge, which carries the inputs that come from
+/// the entry.
+fn bind_phis(cfg: &mut ControlFlowGraph<Block>, phis: Vec<Phi>) -> Edge {
+    let mut entry = Edge::empty(cfg.entry());
+
+    for phi in phis {
+        cfg[phi.block].params.push(phi.value);
+
+        for input in phi.inputs {
+            match input {
+                Input::Predecessor(predecessor, value) => {
+                    for edge in cfg[predecessor].exit.edges_mut() {
+                        if edge.target == phi.block {
+                            edge.params.push(value);
+                        }
+                    }
+                }
+                Input::Entry(value) => entry.params.push(value),
+            }
+        }
+    }
+
+    entry
 }
 
 /// Rewrites all block references to surviving SSA values.
