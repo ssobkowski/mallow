@@ -302,6 +302,136 @@ impl<K: Index> fmt::Debug for IndexSet<K> {
     }
 }
 
+/// A set of registers, stored inline as a 256 bit bitset.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct RegSet([u64; 4]);
+
+impl RegSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the word that holds `reg` and the bit for `reg` in that word.
+    fn locate(reg: u8) -> (usize, u64) {
+        (usize::from(reg / 64), 1u64 << (reg % 64))
+    }
+
+    /// Adds `reg`, returning whether it was newly inserted.
+    pub fn insert(&mut self, reg: u8) -> bool {
+        let (word, bit) = Self::locate(reg);
+        let new = self.0[word] & bit == 0;
+        self.0[word] |= bit;
+        new
+    }
+
+    /// Removes `reg`, returning whether it was present.
+    pub fn remove(&mut self, reg: u8) -> bool {
+        let (word, bit) = Self::locate(reg);
+        let had = self.0[word] & bit != 0;
+        self.0[word] &= !bit;
+        had
+    }
+
+    pub fn contains(&self, reg: u8) -> bool {
+        let (word, bit) = Self::locate(reg);
+        self.0[word] & bit != 0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.iter().map(|w| w.count_ones() as usize).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0 == [0; 4]
+    }
+
+    /// Adds every register of `other`.
+    pub fn union_with(&mut self, other: &Self) {
+        for (a, b) in self.0.iter_mut().zip(other.0) {
+            *a |= b;
+        }
+    }
+
+    /// Returns the registers of `self` that are not in `other`.
+    pub fn difference(&self, other: &Self) -> Self {
+        let mut out = *self;
+        for (a, b) in out.0.iter_mut().zip(other.0) {
+            *a &= !b;
+        }
+        out
+    }
+
+    /// Returns whether every register of `self` is also in `other`.
+    pub fn is_subset(&self, other: &Self) -> bool {
+        self.0.iter().zip(other.0).all(|(a, b)| a & !b == 0)
+    }
+
+    /// Returns whether `self` and `other` have no register in common.
+    pub fn is_disjoint(&self, other: &Self) -> bool {
+        self.0.iter().zip(other.0).all(|(a, b)| a & b == 0)
+    }
+
+    pub fn iter(&self) -> RegSetIter<'_> {
+        RegSetIter(IndexSetIter::new(&self.0))
+    }
+}
+
+/// Iterator over the registers of a [`RegSet`] in ascending order.
+pub struct RegSetIter<'a>(IndexSetIter<'a>);
+
+impl Iterator for RegSetIter<'_> {
+    type Item = u8;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        // The set only has 256 bits, so every index fits in a `u8`.
+        self.0.next().map(|index| index as u8)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl ExactSizeIterator for RegSetIter<'_> {}
+impl FusedIterator for RegSetIter<'_> {}
+
+impl<'a> IntoIterator for &'a RegSet {
+    type Item = u8;
+    type IntoIter = RegSetIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl Extend<u8> for RegSet {
+    fn extend<I: IntoIterator<Item = u8>>(&mut self, iter: I) {
+        for reg in iter {
+            self.insert(reg);
+        }
+    }
+}
+
+impl<'a> Extend<&'a u8> for RegSet {
+    fn extend<I: IntoIterator<Item = &'a u8>>(&mut self, iter: I) {
+        self.extend(iter.into_iter().copied());
+    }
+}
+
+impl FromIterator<u8> for RegSet {
+    fn from_iter<I: IntoIterator<Item = u8>>(iter: I) -> Self {
+        let mut set = Self::new();
+        set.extend(iter);
+        set
+    }
+}
+
+impl fmt::Debug for RegSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.iter()).finish()
+    }
+}
+
 /// A set of arena ids, backed by an [`IndexSet`] of their indices.
 ///
 /// Unlike `IndexSet<Id<T>>`, the set remembers the arena it belongs to, so

@@ -11,7 +11,7 @@ use super::{
     self as ir, Block, BlockExit, Capture, DebugBinding, Function, Pack, PackId, ParamCell, Value,
     ValueId,
 };
-use crate::collections::{ArenaSet, HashMap, HashSet, IndexMap, IndexSet};
+use crate::collections::{ArenaSet, HashMap, HashSet, IndexMap, IndexSet, RegSet};
 use crate::common::ByteString;
 use crate::disasm::Chunk;
 use crate::il::{
@@ -45,301 +45,411 @@ struct DeferredValue {
     index: usize,
 }
 
-/// Identifies a place where a cell is first opened.
+/// A place that needs a captured register in a cell.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
-enum OpenSite {
-    /// A reference capture that found its register closed.
+enum CellOpen {
+    /// A reference `CAPTURE` instruction.
     Capture { block: usize, instr: usize },
-    /// A cell forced open at the end of a block, before the block's exit.
+    /// The end of a block, before the block's exit, where a hoist needs the cell.
     Hoisted { block: usize, reg: u8 },
-    /// A cell forced open with the function, before the entry block runs.
+    /// The start of the function, before the entry block runs.
     Entry { reg: u8 },
 }
 
-/// Storage of one physical register during the capture analysis.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RegisterCell {
-    /// The register holds its value itself.
-    Unopened,
-    /// A cell holds the register's value.
-    Open(OpenSite),
-    /// A `CLOSEUPVALS` closed the register's cell.
-    Closed,
-}
-
-impl RegisterCell {
-    /// Returns the storage on a join of two paths. A path that closed the
-    /// cell closes it for the join. Paths that disagree otherwise leave the
-    /// register unopened.
-    fn meet(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Closed, _) | (_, Self::Closed) => Self::Closed,
-            _ if self == other => self,
-            _ => Self::Unopened,
-        }
-    }
-}
-
-/// Capture storage state for physical registers.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CaptureState {
-    /// Storage of each register.
-    cells: Box<[RegisterCell]>,
-}
-
-impl CaptureState {
-    /// Creates a new capture state with the given amount of register slots.
-    fn new(slots: u8) -> Self {
-        Self {
-            cells: vec![RegisterCell::Unopened; slots as usize].into_boxed_slice(),
-        }
-    }
-
-    /// Returns the site that opened one register's cell.
-    fn open_site(&self, reg: u8) -> Option<OpenSite> {
-        match self.cells[reg as usize] {
-            RegisterCell::Open(site) => Some(site),
-            RegisterCell::Unopened | RegisterCell::Closed => None,
-        }
-    }
-
-    /// Opens one register's cell at a site unless it is already open.
-    ///
-    /// Returns whether this site opened the cell.
-    fn open_at(&mut self, reg: u8, site: OpenSite) -> bool {
-        let cell = &mut self.cells[reg as usize];
-        if matches!(cell, RegisterCell::Open(_)) {
-            return false;
-        }
-        *cell = RegisterCell::Open(site);
-        true
-    }
-
-    /// Closes captured registers.
-    fn close(&mut self, from_reg: u8) {
-        self.cells[from_reg as usize..].fill(RegisterCell::Closed);
-    }
-
-    /// Records a write to a register. A closed register then holds a new
-    /// value, which can belong to a new local.
-    fn write(&mut self, reg: u8) {
-        let cell = &mut self.cells[reg as usize];
-        if *cell == RegisterCell::Closed {
-            *cell = RegisterCell::Unopened;
-        }
-    }
-
-    /// Merges the exit states of a block's predecessors into its entry state.
-    ///
-    /// # Returns
-    ///
-    /// Returns the merged state and the registers that conflict. A register
-    /// conflicts when its predecessors disagree about it and none of them
-    /// closed it. A block without predecessors starts with every register
-    /// unopened.
-    fn merged<'a>(
-        slots: u8,
-        inputs: impl IntoIterator<Item = &'a Self>,
-    ) -> (Self, SmallVec<[u8; 4]>) {
-        let mut inputs = inputs.into_iter();
-        let Some(first) = inputs.next() else {
-            return (Self::new(slots), SmallVec::new());
-        };
-
-        let mut state = first.clone();
-        // Registers where some input differs from the first one. The set
-        // only allocates once an input differs.
-        let mut differs = IndexSet::new();
-        for input in inputs {
-            for (reg, (cell, other)) in state.cells.iter_mut().zip(&input.cells).enumerate() {
-                if first.cells[reg] != *other {
-                    differs.insert(reg);
-                }
-                *cell = cell.meet(*other);
-            }
-        }
-
-        let conflicts = differs
-            .into_iter()
-            .filter(|&reg| state.cells[reg] != RegisterCell::Closed)
-            .map(|reg| reg as u8)
-            .collect();
-        (state, conflicts)
-    }
-
-    /// Applies one block's captures, closes, and hoisted cells to this state.
-    ///
-    /// Calls `on_open` with each site that opens a cell and its register.
-    fn apply_block(
-        &mut self,
-        block: usize,
-        raw: &RawBlock<'_>,
-        hoists: &[u8],
-        mut on_open: impl FnMut(OpenSite, u8),
-    ) {
-        for (instr, decoded) in raw.instrs.iter().enumerate() {
-            match decoded.instr {
-                il::Instr::Capture {
-                    capture_type: CAPTURE_REF,
-                    reg,
-                } => {
-                    let site = OpenSite::Capture { block, instr };
-                    if self.open_at(reg, site) {
-                        on_open(site, reg);
-                    }
-                }
-                il::Instr::CloseUpvals { reg } => self.close(reg),
-                other => other
-                    .written_registers(self.cells.len() as u8)
-                    .for_each(|reg| self.write(reg)),
-            }
-        }
-        for &reg in hoists {
-            let site = OpenSite::Hoisted { block, reg };
-            if self.open_at(reg, site) {
-                on_open(site, reg);
-            }
-        }
-        for reg in raw.exit_writes.clone() {
-            self.write(reg);
-        }
-    }
-}
-
-/// Function-wide facts about reference-captured registers.
+/// Cells of the registers that closures capture by reference.
 struct FunctionCaptures {
-    /// Cell for each site that opens one.
-    register_cells: HashMap<OpenSite, CellId>,
-    /// Capture state at each raw block entry.
-    block_states: Box<[CaptureState]>,
-    /// Registers forced open at the end of each raw block.
-    block_hoists: Box<[SmallVec<[u8; 4]>]>,
-    /// Registers forced open with the function, before the entry block runs.
-    entry_hoists: SmallVec<[u8; 4]>,
+    /// Cell born at each birth site.
+    open_cells: HashMap<CellOpen, CellId>,
+    /// Cells active at each raw block entry, with the register each one backs.
+    entry_cells: Box<[Vec<(u8, CellId)>]>,
+    /// Registers whose cell each raw block demands at its end.
+    block_hoists: Box<[RegSet]>,
+    /// Registers whose cell is born with the function, before the entry block runs.
+    entry_hoists: RegSet,
 }
 
 impl FunctionCaptures {
     /// Finds which cell backs each captured register at every block entry.
     ///
-    /// Capture states flow along control-flow edges. When predecessors of a join disagree
-    /// about a register's cell, the cell is hoisted to the end of the join's immediate
-    /// dominator so that every path into the join shares it, and the analysis reruns.
-    /// A join where any path closed the cell has it closed, and needs no hoist. See
-    /// [`RegisterCell::meet`].
+    /// Registers never affect each other's cells, so each register that some
+    /// `CAPTURE` shares runs its own [`RegisterFlow`].
     fn analyze(
         slots: u8,
         cfg: &ControlFlowGraph<RawBlock<'_>>,
         cells: &mut Arena<Cell>,
     ) -> Result<Self> {
-        let idoms = cfg.idoms();
-        let mut block_hoists = vec![SmallVec::new(); cfg.len()].into_boxed_slice();
-        let mut entry_hoists = SmallVec::new();
-        let mut hoisted = HashSet::default();
+        let mut captures = Self {
+            open_cells: HashMap::default(),
+            entry_cells: vec![Vec::new(); cfg.len()].into_boxed_slice(),
+            block_hoists: vec![RegSet::new(); cfg.len()].into_boxed_slice(),
+            entry_hoists: RegSet::new(),
+        };
 
-        loop {
-            let (block_states, conflicts, sites) =
-                Self::propagate(slots, cfg, &block_hoists, &entry_hoists);
-            if conflicts.is_empty() {
-                // Allocation does not make a cell active. Opening sites activate it while lifting.
-                let register_cells = sites
-                    .into_iter()
-                    .map(|(site, reg)| {
-                        let cell = cells.alloc(Cell {
-                            origin: CellOrigin::CapturedRegister(reg),
-                        });
-                        (site, cell)
-                    })
-                    .collect();
+        let captured: RegSet = cfg
+            .items()
+            .flat_map(|raw| raw.instrs.iter())
+            .filter_map(|decoded| match decoded.instr {
+                il::Instr::Capture {
+                    capture_type: CAPTURE_REF,
+                    reg,
+                } => Some(reg),
+                _ => None,
+            })
+            .collect();
+        if captured.is_empty() {
+            return Ok(captures);
+        }
 
-                return Ok(Self {
-                    register_cells,
-                    block_states,
-                    block_hoists,
-                    entry_hoists,
+        for reg in &captured {
+            let mut flow = RegisterFlow::new(reg, slots, cfg);
+            let (entries, births) = flow.solve()?;
+
+            // Allocation does not make a cell active. The lifter activates each
+            // cell when it reaches the cell's birth.
+            for birth in births {
+                let cell = cells.alloc(Cell {
+                    origin: CellOrigin::CapturedRegister(reg),
                 });
+                captures.open_cells.insert(birth, cell);
+            }
+            for (block, entry) in entries.into_iter().enumerate() {
+                if let Some(site) = entry {
+                    captures.entry_cells[block].push((reg, captures.cell(site)?));
+                }
+            }
+            for block in flow.hoists.iter() {
+                captures.block_hoists[block].insert(reg);
+            }
+            if flow.entry_hoist {
+                captures.entry_hoists.insert(reg);
+            }
+        }
+
+        Ok(captures)
+    }
+
+    /// Returns the cell born at one site.
+    fn cell(&self, site: CellOpen) -> Result<CellId> {
+        self.open_cells
+            .get(&site)
+            .copied()
+            .with_context(|| format!("no cell is born at {site:?}"))
+    }
+}
+
+/// A capture related event.
+#[derive(Debug, Clone, Copy)]
+enum CellEvent {
+    /// A reference capture or a hoist. It gives birth to a cell when the
+    /// register has none, and shares the register's cell otherwise.
+    Demand(CellOpen),
+    /// A `CLOSEUPVALS` that covers the register.
+    Close,
+    /// A write to the register.
+    Write,
+}
+
+/// Where a captured register lives at one point of the function.
+///
+/// The states are ordered from [`CellState::Ended`] up to
+/// [`CellState::Celled`]. Paths meet at their lowest state. One ended path
+/// ends the register, and one path without a cell leaves it plain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CellState {
+    /// Some path reaches the point from a `CLOSEUPVALS` with no write or
+    /// demand after it. The local that owned the cell has ended there, so
+    /// the point needs no cell.
+    Ended,
+    /// The register is a plain value on some path.
+    Plain,
+    /// The register is in a cell on every path.
+    Celled,
+}
+
+impl CellState {
+    /// Returns the state after one event.
+    const fn after(self, event: CellEvent) -> Self {
+        match (event, self) {
+            (CellEvent::Demand(_), _) => Self::Celled,
+            (CellEvent::Close, _) => Self::Ended,
+            (CellEvent::Write, Self::Ended) => Self::Plain,
+            (CellEvent::Write, state) => state,
+        }
+    }
+}
+
+/// The cell analysis of one register that closures capture by reference.
+///
+/// A demand is a reference `CAPTURE` or a hoist. Both need the register in a
+/// cell. A demand that finds the register without a cell gives birth to a new
+/// cell. A demand that finds a cell already there shares it.
+///
+/// The lifter has to know, at every block entry, whether the register is in a
+/// cell and in which one. Three steps answer that. The first and the last are
+/// forward dataflow problems with a finite lattice and monotone transfer
+/// functions, so each one reaches its fixed point:
+///
+/// 1. State. The [`CellState`] at the start and the end of every block.
+/// 2. Births. A demand that finds the register outside [`CellState::Celled`]
+///    gives birth to a new cell. This is a single scan with the states.
+/// 3. Reaching births. This is reaching definitions, where the definitions
+///    are the births. It names the cell at every celled point.
+///
+/// A cell has one birth, and the birth must dominate every place the cell is
+/// used. A join breaks this when only some of its inputs are celled, or when
+/// two different births reach it. Such a join gets a hoist at the end of its
+/// immediate dominator, and the analysis runs again. Every join is repaired
+/// at most once, so this ends too.
+struct RegisterFlow<'a, 'c> {
+    /// The captured register.
+    reg: u8,
+    /// Graph of the function's raw blocks.
+    cfg: &'a ControlFlowGraph<RawBlock<'c>>,
+    /// Events of each block body, in order.
+    events: Box<[Vec<CellEvent>]>,
+    /// Blocks that demand the register's cell at their end.
+    hoists: IndexSet<usize>,
+    /// Whether the register's cell is born with the function.
+    entry_hoist: bool,
+}
+
+impl<'a, 'c> RegisterFlow<'a, 'c> {
+    /// Collects the events of every block for one register.
+    fn new(reg: u8, slots: u8, cfg: &'a ControlFlowGraph<RawBlock<'c>>) -> Self {
+        let events = cfg
+            .nodes()
+            .map(|block| {
+                cfg[block]
+                    .instrs
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(instr, decoded)| match decoded.instr {
+                        il::Instr::Capture {
+                            capture_type: CAPTURE_REF,
+                            reg: captured,
+                        } if captured == reg => {
+                            Some(CellEvent::Demand(CellOpen::Capture { block, instr }))
+                        }
+                        il::Instr::CloseUpvals { reg: from } if from <= reg => {
+                            Some(CellEvent::Close)
+                        }
+                        other => other
+                            .written_registers(slots)
+                            .contains(&reg)
+                            .then_some(CellEvent::Write),
+                    })
+                    .collect()
+            })
+            .collect();
+        Self {
+            reg,
+            cfg,
+            events,
+            hoists: IndexSet::new(),
+            entry_hoist: false,
+        }
+    }
+
+    /// Returns the events of one block, including its hoist and the writes
+    /// of its exit.
+    fn block_events(&self, block: usize) -> impl Iterator<Item = CellEvent> + '_ {
+        let hoist = self
+            .hoists
+            .contains(block)
+            .then_some(CellEvent::Demand(CellOpen::Hoisted {
+                block,
+                reg: self.reg,
+            }));
+        let exit_write = self.cfg[block]
+            .exit_writes
+            .contains(&self.reg)
+            .then_some(CellEvent::Write);
+        self.events[block]
+            .iter()
+            .copied()
+            .chain(hoist)
+            .chain(exit_write)
+    }
+
+    /// Finds the cell at every block entry and every site that gives birth to a cell.
+    fn solve(&mut self) -> Result<(Vec<Option<CellOpen>>, Vec<CellOpen>)> {
+        let mut repaired = HashSet::default();
+        loop {
+            let (entries, births, conflicts) = self.analyze()?;
+            if conflicts.is_empty() {
+                return Ok((entries, births));
             }
 
-            for (join, reg) in conflicts {
+            for join in conflicts {
                 ensure!(
-                    hoisted.insert((join, reg)),
-                    "captured R{reg} still disagrees at bb{join} after hoisting its cell"
+                    repaired.insert(join),
+                    "captured R{} still disagrees at bb{join} after hoisting its cell",
+                    self.reg
                 );
 
                 // Only the entry block has no immediate dominator.
-                match idoms.idom(join) {
-                    Some(dominator) => block_hoists[dominator].push(reg),
-                    None => entry_hoists.push(reg),
+                match self.cfg.idoms().idom(join) {
+                    Some(dominator) => _ = self.hoists.insert(dominator),
+                    None => self.entry_hoist = true,
                 }
             }
         }
     }
 
-    /// Runs the capture dataflow to a fixed point for one set of hoisted cells.
+    /// Runs the three steps once with the current hoists.
     ///
-    /// Returns the entry state of each block, every `(join, reg)` whose predecessors
-    /// disagree, and each opening site with its register in reverse post order.
+    /// Returns the birth of the cell at each block entry, the births in
+    /// reverse post order, and the joins that break the single birth rule.
     #[allow(clippy::type_complexity)]
-    fn propagate(
-        slots: u8,
-        cfg: &ControlFlowGraph<RawBlock<'_>>,
-        block_hoists: &[SmallVec<[u8; 4]>],
-        entry_hoists: &[u8],
-    ) -> (Box<[CaptureState]>, Vec<(usize, u8)>, Vec<(OpenSite, u8)>) {
-        let order = cfg.rpo();
-        let mut exits: Vec<Option<CaptureState>> = vec![None; cfg.len()];
-        let mut entries = vec![CaptureState::new(slots); cfg.len()].into_boxed_slice();
-        let mut sites = Vec::new();
+    fn analyze(&self) -> Result<(Vec<Option<CellOpen>>, Vec<CellOpen>, Vec<usize>)> {
+        // 1. State. Where the register lives at the start and the end of
+        //    each block.
+        let entry_state = if self.entry_hoist {
+            CellState::Celled
+        } else {
+            CellState::Plain
+        };
+        let (state_in, state_out) =
+            self.forward(CellState::Celled, entry_state, Ord::min, CellState::after);
 
-        let mut function_entry = CaptureState::new(slots);
-        for &reg in entry_hoists {
-            let site = OpenSite::Entry { reg };
-            if function_entry.open_at(reg, site) {
-                sites.push((site, reg));
+        // 2. Births. The demands that find the register without a cell.
+        let entry_demand = CellOpen::Entry { reg: self.reg };
+        let mut opens = Vec::new();
+        if self.entry_hoist {
+            opens.push(entry_demand);
+        }
+        for &block in self.cfg.rpo() {
+            let mut state = state_in[block];
+            for event in self.block_events(block) {
+                if let CellEvent::Demand(site) = event
+                    && state != CellState::Celled
+                {
+                    opens.push(site);
+                }
+                state = state.after(event);
             }
         }
 
-        // Predecessors that have not been visited yet are skipped.
-        let entry_state = |block: usize, exits: &[Option<CaptureState>]| {
-            let function_entry = (block == cfg.entry()).then_some(&function_entry);
-            CaptureState::merged(
-                slots,
-                function_entry.into_iter().chain(
-                    cfg.predecessors(block)
-                        .filter_map(|predecessor| exits[predecessor].as_ref()),
-                ),
-            )
-        };
+        // 3. Reaching births. Which births reach the start and the end of
+        //    each block. This is a may problem.
+        let mut initial: SmallVec<[_; 2]> = SmallVec::new();
+        if self.entry_hoist {
+            initial.push(entry_demand);
+        }
+        let (cells_in, cells_out) = self.forward(
+            SmallVec::new(),
+            initial,
+            |mut a, b| {
+                for site in b {
+                    if !a.contains(&site) {
+                        a.push(site);
+                    }
+                }
+                a
+            },
+            |reaching, event| match event {
+                CellEvent::Demand(site) if opens.contains(&site) => smallvec![site],
+                _ => reaching,
+            },
+        );
 
+        let mut conflicts = Vec::new();
+        for &block in self.cfg.rpo() {
+            if state_in[block] == CellState::Ended {
+                continue;
+            }
+            let function_entry = (block == self.cfg.entry())
+                .then(|| (self.entry_hoist, self.entry_hoist.then_some(entry_demand)));
+            let inputs = function_entry
+                .into_iter()
+                .chain(self.cfg.predecessors(block).map(|predecessor| {
+                    let birth = match cells_out[predecessor].as_slice() {
+                        [site] => Some(*site),
+                        _ => None,
+                    };
+                    (state_out[predecessor] == CellState::Celled, birth)
+                }));
+
+            // A block conflicts when only some inputs are celled, or when the
+            // celled inputs bring different births.
+            //
+            // An input that more than one birth reaches lies after a join
+            // that already conflicts, so it only counts for being celled.
+            let mut any_celled = false;
+            let mut all_celled = true;
+            let mut incoming_births = SmallVec::<[CellOpen; 2]>::new();
+            for (celled, birth) in inputs {
+                any_celled |= celled;
+                all_celled &= celled;
+                if let Some(site) = birth.filter(|_| celled)
+                    && !incoming_births.contains(&site)
+                {
+                    incoming_births.push(site);
+                }
+            }
+            if any_celled && (!all_celled || incoming_births.len() > 1) {
+                conflicts.push(block);
+            }
+        }
+        if !conflicts.is_empty() {
+            return Ok((Vec::new(), Vec::new(), conflicts));
+        }
+
+        // Without conflicts, exactly one birth reaches each celled entry.
+        let entries = self
+            .cfg
+            .nodes()
+            .map(|block| {
+                if state_in[block] != CellState::Celled {
+                    return Ok(None);
+                }
+                let [site] = cells_in[block].as_slice() else {
+                    bail!("captured R{} has no single cell at bb{block}", self.reg);
+                };
+                Ok(Some(*site))
+            })
+            .collect::<Result<_>>()?;
+        Ok((entries, opens, conflicts))
+    }
+
+    /// Solves one forward dataflow problem to its fixed point.
+    ///
+    /// Every block exit starts at `initial`, which must be the identity of
+    /// `meet`. The function entry feeds `entry` into the entry block. `step`
+    /// applies one event.
+    ///
+    /// Returns the value at every block entry and every block exit.
+    fn forward<T: Clone + PartialEq>(
+        &self,
+        initial: T,
+        entry: T,
+        meet: impl Fn(T, T) -> T,
+        step: impl Fn(T, CellEvent) -> T,
+    ) -> (Vec<T>, Vec<T>) {
+        let mut ins = vec![initial.clone(); self.cfg.len()];
+        let mut outs = vec![initial.clone(); self.cfg.len()];
         let mut changed = true;
         while changed {
             changed = false;
-            for &block in order {
-                let (entry, _) = entry_state(block, &exits);
-                let mut exit = entry.clone();
-                exit.apply_block(block, &cfg[block], &block_hoists[block], |_, _| {});
-                entries[block] = entry;
-                if exits[block].as_ref() != Some(&exit) {
-                    exits[block] = Some(exit);
+            for &block in self.cfg.rpo() {
+                let function_entry = (block == self.cfg.entry()).then(|| entry.clone());
+                let merged = function_entry
+                    .into_iter()
+                    .chain(
+                        self.cfg
+                            .predecessors(block)
+                            .map(|predecessor| outs[predecessor].clone()),
+                    )
+                    .fold(initial.clone(), &meet);
+                ins[block] = merged.clone();
+                let out = self.block_events(block).fold(merged, &step);
+                if outs[block] != out {
+                    outs[block] = out;
                     changed = true;
                 }
             }
         }
-
-        let mut conflicts = Vec::new();
-        for &block in order {
-            let (mut state, block_conflicts) = entry_state(block, &exits);
-            conflicts.extend(block_conflicts.into_iter().map(|reg| (block, reg)));
-            state.apply_block(block, &cfg[block], &block_hoists[block], |site, reg| {
-                sites.push((site, reg));
-            });
-        }
-
-        (entries, conflicts, sites)
-    }
-
-    /// Returns the cell opened at one site.
-    fn cell(&self, site: OpenSite) -> Option<CellId> {
-        self.register_cells.get(&site).copied()
+        (ins, outs)
     }
 }
 
@@ -401,7 +511,7 @@ impl<'c> FunctionLifter<'c> {
             .with_context(|| format!("invalid string id {id:?}"))
     }
 
-    /// Returns the cells that open with the function, each holding its parameter.
+    /// Returns the cells born with the function, each holding its parameter.
     fn param_cells(
         &self,
         params: &[ValueId],
@@ -410,16 +520,13 @@ impl<'c> FunctionLifter<'c> {
         self.captures
             .entry_hoists
             .iter()
-            .map(|&reg| {
+            .map(|reg| {
                 // A register that is live into the entry block is defined before the
                 // first instruction, which only a parameter is.
                 let param = *params.get(reg as usize).with_context(|| {
-                    format!("captured R{reg} is open on entry but is not a parameter")
+                    format!("captured R{reg} has a cell on entry but is not a parameter")
                 })?;
-                let cell = self
-                    .captures
-                    .cell(OpenSite::Entry { reg })
-                    .with_context(|| format!("R{reg} has no cell opened on entry"))?;
+                let cell = self.captures.cell(CellOpen::Entry { reg })?;
                 if let Some(index) = self.proto.local_index_at(reg, 0) {
                     bindings[index].cells.push(cell);
                 }
@@ -448,7 +555,7 @@ impl<'c> FunctionLifter<'c> {
         let param_cells = self.param_cells(&params, &mut bindings)?;
 
         let mut blocks = vec![None; self.graph.len()];
-        for block_index in self.graph.reverse_post_order() {
+        for &block_index in self.graph.rpo() {
             let lifter = BlockLifter::new(
                 &self,
                 &mut ssa,
@@ -545,8 +652,8 @@ struct BlockLifter<'l, 'c, 'g> {
     pending: Option<PendingValues>,
     /// Register values projected only when they are read.
     deferred: Box<[Option<DeferredValue>]>,
-    /// Capture state at the current instruction.
-    capture_state: CaptureState,
+    /// Active cell backing each register at the current instruction.
+    active_cells: Box<[Option<CellId>]>,
 }
 
 impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
@@ -559,7 +666,11 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
         close_loads: &'l mut Vec<ValueId>,
         block: usize,
     ) -> Self {
-        let capture_state = function.captures.block_states[block].clone();
+        let mut active_cells =
+            vec![None; function.proto.max_stack_size as usize].into_boxed_slice();
+        for &(reg, cell) in &function.captures.entry_cells[block] {
+            active_cells[reg as usize] = Some(cell);
+        }
         Self {
             function,
             ssa,
@@ -571,7 +682,7 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
             emitted: Vec::new(),
             pending: None,
             deferred: vec![None; function.proto.max_stack_size as usize].into_boxed_slice(),
-            capture_state,
+            active_cells,
         }
     }
 
@@ -582,11 +693,11 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
             self.lift_instr(instr)?;
         }
 
-        // Cells shared by paths that join later are opened before the block's exit.
-        for &reg in &self.function.captures.block_hoists[self.block] {
-            self.open_cell_at(
+        // Cells shared by paths that join later are demanded before the block's exit.
+        for reg in &self.function.captures.block_hoists[self.block] {
+            self.demand_cell(
                 reg,
-                OpenSite::Hoisted {
+                CellOpen::Hoisted {
                     block: self.block,
                     reg,
                 },
@@ -674,9 +785,8 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
     }
 
     /// Returns the active cell for a captured register.
-    fn open_cell(&self, reg: u8) -> Option<CellId> {
-        let site = self.capture_state.open_site(reg)?;
-        self.function.captures.cell(site)
+    fn active_cell(&self, reg: u8) -> Option<CellId> {
+        self.active_cells[reg as usize]
     }
 
     /// Projects a deferred register into its current storage.
@@ -699,7 +809,7 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
                 pack,
                 index: (reg - base) as usize,
             });
-            if self.open_cell(reg).is_some() {
+            if self.active_cell(reg).is_some() {
                 self.materialize_deferred(reg);
             }
         }
@@ -748,7 +858,7 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
             return value;
         }
 
-        let value = match self.open_cell(reg) {
+        let value = match self.active_cell(reg) {
             Some(cell) => {
                 self.record_debug_cell_read(reg, cell);
                 let out = self.value();
@@ -780,7 +890,7 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
     fn write_reg(&mut self, reg: u8, value: ValueId) {
         self.deferred[reg as usize] = None;
         self.record_debug_write(reg, value);
-        match self.open_cell(reg) {
+        match self.active_cell(reg) {
             Some(cell) => {
                 self.record_debug_cell_write(reg, cell);
                 self.emitted.push(ir::Instr::StoreCell { cell, value });
@@ -844,28 +954,25 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
         self.emitted.push(ir::Instr::SetTable { table, key, value });
     }
 
-    /// Returns the [`OpenSite`] for the instruction that was just consumed.
-    fn capture_site(&self) -> OpenSite {
-        OpenSite::Capture {
+    /// Returns the [`NeedsCell`] for the instruction that was just consumed.
+    fn capture_site(&self) -> CellOpen {
+        CellOpen::Capture {
             block: self.block,
             instr: self.cursor - 1,
         }
     }
 
-    /// Marks one register's cell open at a site without initializing it.
-    fn activate_cell(&mut self, reg: u8, site: OpenSite) -> Result<CellId> {
-        let cell = self
-            .function
-            .captures
-            .cell(site)
-            .with_context(|| format!("R{reg} has no cell opened at {site:?}"))?;
-        self.capture_state.open_at(reg, site);
+    /// Makes the cell born at `site` the register's active cell without initializing it.
+    fn activate_cell(&mut self, reg: u8, site: CellOpen) -> Result<CellId> {
+        let cell = self.function.captures.cell(site)?;
+        self.active_cells[reg as usize] = Some(cell);
         Ok(cell)
     }
 
-    /// Opens one captured register at a site and returns its cell.
-    fn open_cell_at(&mut self, reg: u8, site: OpenSite) -> Result<CellId> {
-        if let Some(cell) = self.open_cell(reg) {
+    /// Returns the register's active cell. A register without one gets the
+    /// cell born at `site`, initialized with the register's current value.
+    fn demand_cell(&mut self, reg: u8, site: CellOpen) -> Result<CellId> {
+        if let Some(cell) = self.active_cell(reg) {
             return Ok(cell);
         }
 
@@ -879,7 +986,7 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
     /// Closes captured cells and moves their values back into registers.
     fn close_cells(&mut self, from_reg: u8) {
         for reg in from_reg..self.function.proto.max_stack_size {
-            let Some(cell) = self.open_cell(reg) else {
+            let Some(cell) = self.active_cell(reg) else {
                 continue;
             };
             self.materialize_deferred(reg);
@@ -891,7 +998,7 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
             self.ssa.write_reg(self.block, reg, value);
         }
 
-        self.capture_state.close(from_reg);
+        self.active_cells[from_reg as usize..].fill(None);
     }
 
     /// Flushes deferred values unless this instruction preserves or consumes them.
@@ -1200,12 +1307,12 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
             let capture = match capture_type {
                 CAPTURE_VAL if reg == closure_reg => Capture::Copy(closure),
                 CAPTURE_VAL => Capture::Copy(self.read_reg(reg)),
-                CAPTURE_REF if reg == closure_reg && self.open_cell(reg).is_none() => {
+                CAPTURE_REF if reg == closure_reg && self.active_cell(reg).is_none() => {
                     let cell = self.activate_cell(reg, self.capture_site())?;
                     recursive_cell = Some(cell);
                     Capture::Share(cell)
                 }
-                CAPTURE_REF => Capture::Share(self.open_cell_at(reg, self.capture_site())?),
+                CAPTURE_REF => Capture::Share(self.demand_cell(reg, self.capture_site())?),
                 CAPTURE_UPVAL => Capture::Share(self.function.upvalue(reg)?),
                 _ => bail!("unknown capture type {capture_type}"),
             };
