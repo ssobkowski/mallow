@@ -49,27 +49,7 @@ pub trait GraphView {
 
     /// Computes depth-first post-order traversal starting at the entry node.
     fn post_order(&self) -> impl Iterator<Item = Self::Node> {
-        fn dfs<G: GraphView + ?Sized>(
-            graph: &G,
-            node: G::Node,
-            visited: &mut HashSet<G::Node>,
-            order: &mut Vec<G::Node>,
-        ) {
-            if !graph.contains_node(node) || !visited.insert(node) {
-                return;
-            }
-
-            for succ in graph.successors(node) {
-                dfs(graph, succ, visited, order);
-            }
-
-            order.push(node);
-        }
-
-        let mut visited = HashSet::default();
-        let mut order = Vec::new();
-        dfs(self, self.entry(), &mut visited, &mut order);
-        order.into_iter()
+        post_order(self).into_iter()
     }
 
     /// Computes reverse post-order (RPO) traversal starting at the entry node.
@@ -132,6 +112,32 @@ pub trait GraphView {
     }
 }
 
+/// Walks `graph` depth first from its entry and returns the nodes in
+/// post-order.
+pub(crate) fn post_order<G: GraphView + ?Sized>(graph: &G) -> Vec<G::Node> {
+    fn dfs<G: GraphView + ?Sized>(
+        graph: &G,
+        node: G::Node,
+        visited: &mut HashSet<G::Node>,
+        order: &mut Vec<G::Node>,
+    ) {
+        if !graph.contains_node(node) || !visited.insert(node) {
+            return;
+        }
+
+        for succ in graph.successors(node) {
+            dfs(graph, succ, visited, order);
+        }
+
+        order.push(node);
+    }
+
+    let mut visited = HashSet::default();
+    let mut order = Vec::new();
+    dfs(graph, graph.entry(), &mut visited, &mut order);
+    order
+}
+
 impl<G: GraphView + ?Sized> GraphView for &G {
     type Node = G::Node;
     type Item = G::Item;
@@ -166,6 +172,14 @@ impl<G: GraphView + ?Sized> GraphView for &G {
 
     fn len(&self) -> usize {
         (**self).len()
+    }
+
+    fn post_order(&self) -> impl Iterator<Item = Self::Node> {
+        (**self).post_order()
+    }
+
+    fn reverse_post_order(&self) -> impl Iterator<Item = Self::Node> {
+        (**self).reverse_post_order()
     }
 }
 
@@ -203,6 +217,14 @@ impl<G: GraphView + ?Sized> GraphView for &mut G {
 
     fn len(&self) -> usize {
         (**self).len()
+    }
+
+    fn post_order(&self) -> impl Iterator<Item = Self::Node> {
+        (**self).post_order()
+    }
+
+    fn reverse_post_order(&self) -> impl Iterator<Item = Self::Node> {
+        (**self).reverse_post_order()
     }
 }
 

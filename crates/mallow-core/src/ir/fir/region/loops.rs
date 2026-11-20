@@ -206,13 +206,13 @@ impl Loops {
         folding: &Folding,
         diagnostics: &Diagnostics,
     ) -> Self {
-        let idoms = graph.build_idoms();
-        let naturals = natural_loops(graph, &idoms);
+        let idoms = graph.idoms();
+        let naturals = natural_loops(graph, idoms);
         let fors = for_loops(graph, &naturals);
 
         let classifier = Classifier {
             graph,
-            idoms: &idoms,
+            idoms,
             ipdoms,
             folding,
             diagnostics,

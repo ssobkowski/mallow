@@ -9,6 +9,7 @@ mod display;
 mod lifter;
 mod ssa;
 
+use std::cell::OnceCell;
 use std::fmt;
 
 use anyhow::{Result, ensure};
@@ -21,7 +22,7 @@ use crate::collections::HashSet;
 use crate::common::ByteString;
 use crate::il::{ProtoId, ProtoTypeInfo};
 use crate::ir::Debug;
-use crate::ir::graph::{GraphView, GraphViewMut};
+use crate::ir::graph::{self, DominatorTree, GraphView, GraphViewMut};
 use crate::operator::{BinOp, UnOp};
 
 /// Stable identity for one immutable IR value.
@@ -467,6 +468,9 @@ pub struct ControlFlowGraph<T> {
     // Incoming edges (predecessors)
     in_offsets: Box<[usize]>,
     in_edges: Box<[usize]>,
+
+    rpo: OnceCell<Box<[usize]>>,
+    idoms: OnceCell<DominatorTree<usize>>,
 }
 
 impl<T> ControlFlowGraph<T> {
@@ -542,12 +546,34 @@ impl<T> ControlFlowGraph<T> {
             out_edges: out_edges.into_boxed_slice(),
             in_offsets: in_offsets.into_boxed_slice(),
             in_edges: in_edges.into_boxed_slice(),
+            rpo: OnceCell::new(),
+            idoms: OnceCell::new(),
         }
     }
 
     /// Returns the nodes in index order and drops the edges.
     pub fn into_items(self) -> impl ExactSizeIterator<Item = T> {
         self.nodes.into_vec().into_iter()
+    }
+
+    /// Returns the blocks reachable from the entry in reverse post-order.
+    ///
+    /// The order is computed on the first call and kept for the life of the
+    /// graph.
+    pub fn rpo(&self) -> &[usize] {
+        self.rpo.get_or_init(|| {
+            let mut order = graph::post_order(self);
+            order.reverse();
+            order.into_boxed_slice()
+        })
+    }
+
+    /// Returns the dominator tree of the blocks reachable from the entry.
+    ///
+    /// The tree is computed on the first call and kept for the life of the
+    /// graph. [`GraphView::build_idoms`] computes a fresh copy every time.
+    pub fn idoms(&self) -> &DominatorTree<usize> {
+        self.idoms.get_or_init(|| self.build_idoms())
     }
 }
 
@@ -586,6 +612,14 @@ impl<T> GraphView for ControlFlowGraph<T> {
 
     fn len(&self) -> usize {
         self.nodes.len()
+    }
+
+    fn post_order(&self) -> impl Iterator<Item = Self::Node> {
+        self.rpo().iter().rev().copied()
+    }
+
+    fn reverse_post_order(&self) -> impl Iterator<Item = Self::Node> {
+        self.rpo().iter().copied()
     }
 }
 
@@ -746,7 +780,7 @@ impl Function {
 
     /// Checks that every use of a captured-register cell is dominated by its opening.
     fn verify_cells(&self) -> Result<()> {
-        let idoms = self.cfg.build_idoms();
+        let idoms = self.cfg.idoms();
         let opens: Vec<HashSet<CellId>> = self
             .cfg
             .items()

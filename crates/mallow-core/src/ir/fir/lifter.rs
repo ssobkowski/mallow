@@ -231,7 +231,7 @@ impl FunctionCaptures {
         cfg: &ControlFlowGraph<RawBlock<'_>>,
         cells: &mut Arena<Cell>,
     ) -> Result<Self> {
-        let idoms = cfg.build_idoms();
+        let idoms = cfg.idoms();
         let mut block_hoists = vec![SmallVec::new(); cfg.len()].into_boxed_slice();
         let mut entry_hoists = SmallVec::new();
         let mut hoisted = HashSet::default();
@@ -285,7 +285,7 @@ impl FunctionCaptures {
         block_hoists: &[SmallVec<[u8; 4]>],
         entry_hoists: &[u8],
     ) -> (Box<[CaptureState]>, Vec<(usize, u8)>, Vec<(OpenSite, u8)>) {
-        let order: Vec<_> = cfg.reverse_post_order().collect();
+        let order = cfg.rpo();
         let mut exits: Vec<Option<CaptureState>> = vec![None; cfg.len()];
         let mut entries = vec![CaptureState::new(slots); cfg.len()].into_boxed_slice();
         let mut sites = Vec::new();
@@ -313,7 +313,7 @@ impl FunctionCaptures {
         let mut changed = true;
         while changed {
             changed = false;
-            for &block in &order {
+            for &block in order {
                 let (entry, _) = entry_state(block, &exits);
                 let mut exit = entry.clone();
                 exit.apply_block(block, &cfg[block], &block_hoists[block], |_, _| {});
@@ -326,7 +326,7 @@ impl FunctionCaptures {
         }
 
         let mut conflicts = Vec::new();
-        for &block in &order {
+        for &block in order {
             let (mut state, block_conflicts) = entry_state(block, &exits);
             conflicts.extend(block_conflicts.into_iter().map(|reg| (block, reg)));
             state.apply_block(block, &cfg[block], &block_hoists[block], |site, reg| {

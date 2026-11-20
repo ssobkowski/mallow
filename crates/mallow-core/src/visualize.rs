@@ -1,8 +1,8 @@
 use serde_json::{Value, json};
 
 use crate::Unit;
-use crate::ir::fir::{Block, BlockExit, Edge as FirEdge, Function, ValueId};
-use crate::ir::graph::{DominatorTree, GraphView};
+use crate::ir::fir::{Block, BlockExit, ControlFlowGraph, Edge as FirEdge, Function, ValueId};
+use crate::ir::graph::GraphView;
 
 const CHAR_W: f64 = 7.2;
 const LINE_H: f64 = 16.0;
@@ -76,9 +76,17 @@ fn node_size(label: &NodeLabel) -> (f64, f64) {
     (w, h)
 }
 
-fn dom_depths(idoms: &DominatorTree<usize>, entry: usize, node_count: usize) -> Vec<usize> {
+/// Returns each block's depth in the dominator tree. Unreachable blocks get
+/// `usize::MAX`.
+fn dom_depths(cfg: &ControlFlowGraph<Block>) -> Vec<usize> {
+    let node_count = cfg.len();
+    if node_count == 0 {
+        return Vec::new();
+    }
+
+    let idoms = cfg.idoms();
     let mut depth = vec![usize::MAX; node_count];
-    depth[entry] = 0;
+    depth[cfg.entry()] = 0;
 
     let mut changed = true;
     while changed {
@@ -130,10 +138,7 @@ struct GraphPayload {
 
 fn graph_payload(function: &Function, tag: &str) -> GraphPayload {
     let node_count = function.cfg.len();
-    let idoms = (node_count > 0).then(|| function.cfg.build_idoms());
-    let depths = idoms.as_ref().map_or_else(Vec::new, |idoms| {
-        dom_depths(idoms, function.cfg.entry(), node_count)
-    });
+    let depths = dom_depths(&function.cfg);
 
     let labels: Vec<Option<NodeLabel>> = function
         .cfg
@@ -149,97 +154,90 @@ fn graph_payload(function: &Function, tag: &str) -> GraphPayload {
     let mut edge_counter = 0usize;
     let mut edges = Vec::new();
 
-    if let Some(idoms) = idoms.as_ref() {
-        for (src, block) in function.cfg.enumerate() {
-            if !function.cfg.is_reachable(src) {
-                continue;
-            }
+    for (src, block) in function.cfg.enumerate() {
+        if !function.cfg.is_reachable(src) {
+            continue;
+        }
 
-            match &block.exit {
-                BlockExit::Jump(edge) | BlockExit::Fallthrough(edge) => add_edge(
+        match &block.exit {
+            BlockExit::Jump(edge) | BlockExit::Fallthrough(edge) => add_edge(
+                &mut edges,
+                &mut edge_counter,
+                &function.cfg,
+                src,
+                edge,
+                &function.cfg[edge.target].params,
+                "#2196F3",
+                0,
+            ),
+            BlockExit::Branch {
+                then_edge,
+                else_edge,
+                ..
+            } => {
+                // Then is green and left. Else is red and right.
+                add_edge(
                     &mut edges,
                     &mut edge_counter,
                     &function.cfg,
-                    idoms,
                     src,
-                    edge,
-                    &function.cfg[edge.target].params,
-                    "#2196F3",
-                    0,
-                ),
-                BlockExit::Branch {
                     then_edge,
+                    &function.cfg[then_edge.target].params,
+                    "#4CAF50",
+                    0,
+                );
+                add_edge(
+                    &mut edges,
+                    &mut edge_counter,
+                    &function.cfg,
+                    src,
                     else_edge,
-                    ..
-                } => {
-                    // Then is green and left. Else is red and right.
-                    add_edge(
-                        &mut edges,
-                        &mut edge_counter,
-                        &function.cfg,
-                        idoms,
-                        src,
-                        then_edge,
-                        &function.cfg[then_edge.target].params,
-                        "#4CAF50",
-                        0,
-                    );
-                    add_edge(
-                        &mut edges,
-                        &mut edge_counter,
-                        &function.cfg,
-                        idoms,
-                        src,
-                        else_edge,
-                        &function.cfg[else_edge.target].params,
-                        "#f44336",
-                        1,
-                    );
-                }
-                BlockExit::NumericFor {
-                    body_edge,
-                    exit_edge,
-                    ..
-                }
-                | BlockExit::NumericForLoop {
-                    body_edge,
-                    exit_edge,
-                }
-                | BlockExit::GenericFor {
-                    body_edge,
-                    exit_edge,
-                    ..
-                }
-                | BlockExit::GenericForLoop {
-                    body_edge,
-                    exit_edge,
-                    ..
-                } => {
-                    add_edge(
-                        &mut edges,
-                        &mut edge_counter,
-                        &function.cfg,
-                        idoms,
-                        src,
-                        body_edge,
-                        &function.cfg[body_edge.target].params,
-                        "#4CAF50",
-                        0,
-                    );
-                    add_edge(
-                        &mut edges,
-                        &mut edge_counter,
-                        &function.cfg,
-                        idoms,
-                        src,
-                        exit_edge,
-                        &function.cfg[exit_edge.target].params,
-                        "#f44336",
-                        1,
-                    );
-                }
-                BlockExit::Return(_) => {}
+                    &function.cfg[else_edge.target].params,
+                    "#f44336",
+                    1,
+                );
             }
+            BlockExit::NumericFor {
+                body_edge,
+                exit_edge,
+                ..
+            }
+            | BlockExit::NumericForLoop {
+                body_edge,
+                exit_edge,
+            }
+            | BlockExit::GenericFor {
+                body_edge,
+                exit_edge,
+                ..
+            }
+            | BlockExit::GenericForLoop {
+                body_edge,
+                exit_edge,
+                ..
+            } => {
+                add_edge(
+                    &mut edges,
+                    &mut edge_counter,
+                    &function.cfg,
+                    src,
+                    body_edge,
+                    &function.cfg[body_edge.target].params,
+                    "#4CAF50",
+                    0,
+                );
+                add_edge(
+                    &mut edges,
+                    &mut edge_counter,
+                    &function.cfg,
+                    src,
+                    exit_edge,
+                    &function.cfg[exit_edge.target].params,
+                    "#f44336",
+                    1,
+                );
+            }
+            BlockExit::Return(_) => {}
         }
     }
 
@@ -265,11 +263,10 @@ fn graph_payload(function: &Function, tag: &str) -> GraphPayload {
     }
 }
 
-fn add_edge<G: GraphView<Node = usize>>(
+fn add_edge(
     edges: &mut Vec<Edge>,
     edge_counter: &mut usize,
-    graph: &G,
-    idoms: &DominatorTree<usize>,
+    cfg: &ControlFlowGraph<Block>,
     src: usize,
     block_edge: &FirEdge,
     target_params: &[ValueId],
@@ -277,7 +274,7 @@ fn add_edge<G: GraphView<Node = usize>>(
     src_port_order: usize,
 ) {
     let dst = block_edge.target;
-    if !graph.is_reachable(dst) {
+    if !cfg.is_reachable(dst) {
         return;
     }
 
@@ -292,7 +289,7 @@ fn add_edge<G: GraphView<Node = usize>>(
             .zip(block_edge.params.iter().copied())
             .collect(),
         color,
-        is_back: idoms.dominates(dst, src),
+        is_back: cfg.idoms().dominates(dst, src),
         src_port_order,
     });
 }

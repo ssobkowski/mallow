@@ -506,6 +506,10 @@ impl<'cfg> RegionGraph<'cfg> {
             .collect();
         Self { cfg, leaves }
     }
+
+    fn idoms(&self) -> &'cfg DominatorTree<usize> {
+        self.cfg.idoms()
+    }
 }
 
 impl GraphView for RegionGraph<'_> {
@@ -609,7 +613,8 @@ impl<'f, 'd> Structurer<'f, 'd> {
 
     /// Recursively structures the region graph into a [`Shape`] tree.
     fn structure(&self) -> Result<Shape> {
-        let blocks = self.graph.reverse_post_order().collect();
+        let exit = (!self.graph.leaves.is_empty()).then(|| self.graph.exit());
+        let blocks = self.graph.cfg.rpo().iter().copied().chain(exit).collect();
         let exits = [self.graph.exit()].into_iter().collect();
         let scope = Scope {
             entry: self.graph.entry(),

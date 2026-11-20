@@ -12,7 +12,7 @@ use crate::ir::fir::folding::Folding;
 use crate::ir::fir::region::{Predicate, Shape};
 use crate::ir::fir::storage::Storage;
 use crate::ir::fir::{self, PackId};
-use crate::ir::graph::{DominatorTree, GraphView};
+use crate::ir::graph::GraphView;
 use crate::logging::Diagnostics;
 
 /// Structures the FIR function into a control shape, then lifts it to NIR.
@@ -81,15 +81,13 @@ struct SsaMeta<'s> {
     storage: &'s Storage,
     /// A list of synthetic nil declarations grouped by dominating block.
     declarations: Vec<Vec<ValueId>>,
-    /// Immediate dominators for every reachable FIR block.
-    idoms: DominatorTree<usize>,
 }
 
 impl<'s> SsaMeta<'s> {
     /// Places a declaration for every storage assigned through block parameters.
     fn build(function: &fir::Function, storage: &'s Storage) -> Self {
         let cfg = &function.cfg;
-        let idoms = cfg.build_idoms();
+        let idoms = cfg.idoms();
 
         let mut storage_blocks: HashMap<_, Vec<_>> = HashMap::default();
         for block in cfg.post_order() {
@@ -118,7 +116,6 @@ impl<'s> SsaMeta<'s> {
         Self {
             storage,
             declarations,
-            idoms,
         }
     }
 
@@ -135,12 +132,13 @@ impl<'s> SsaMeta<'s> {
         block: usize,
         storage: ValueId,
     ) -> bool {
-        let mut dominator = self.idoms.idom(block);
-        while let Some(block) = dominator {
-            if self.block_defines_storage(function, block, storage) {
-                return true;
-            }
-            dominator = self.idoms.idom(block);
+        if function
+            .cfg
+            .idoms()
+            .dominators(block)
+            .any(|dominator| self.block_defines_storage(function, dominator, storage))
+        {
+            return true;
         }
 
         for instr in &function.cfg[block].instrs {
