@@ -1,31 +1,28 @@
-use std::collections::VecDeque;
+mod captures;
+mod transform;
 
 use anyhow::{Context, Result, bail, ensure};
 use id_arena::Arena;
-use smallvec::{SmallVec, smallvec};
 use smol_str::{SmolStr, ToSmolStr};
 
-use super::cflow::{Cond, CondRhs, RawBlock, RawBlockExit, build_raw_from_proto};
-use super::ssa::{Input, Phi, Ssa};
+use super::cflow::{Cond, CondRhs, RawBlock, RawBlockExit};
+use super::ssa::Ssa;
 use super::{
-    self as ir, Block, BlockExit, Capture, DebugBinding, Function, Pack, PackId, ParamCell, Value,
-    ValueId,
+    self as ir, Block, BlockExit, Capture, DebugBinding, Function, Pack, PackId, ParamCell, ValueId,
 };
-use crate::collections::{ArenaSet, HashMap, HashSet, IndexMap, IndexSet, RegSet};
 use crate::common::ByteString;
 use crate::disasm::Chunk;
 use crate::il::{
     self, ChildProtoId, ConstId, Count, DecodedInstr, ImportPath, Proto, ProtoId, ProtoTypeInfo,
     StringId, reg_add, reg_range,
 };
+use crate::ir::fir::lifter::captures::{
+    CAPTURE_REF, CAPTURE_UPVAL, CAPTURE_VAL, CellOpen, FunctionCaptures,
+};
 use crate::ir::fir::{Cell, CellId, CellOrigin, ControlFlowGraph, Edge};
-use crate::ir::graph::{GraphView as _, GraphViewMut as _};
+use crate::ir::graph::GraphView as _;
 use crate::ir::{Debug, DebugLocal, Unit, UserdataTypeMapping};
 use crate::operator::{BinOp, UnOp};
-
-pub const CAPTURE_VAL: u8 = 0;
-pub const CAPTURE_REF: u8 = 1;
-pub const CAPTURE_UPVAL: u8 = 2;
 
 /// An open value pack waiting for a variadic consumer.
 #[derive(Debug, Clone, Copy)]
@@ -34,423 +31,6 @@ struct PendingValues {
     base: u8,
     /// The open pack.
     pack: PackId,
-}
-
-/// A register value that can be projected from an open pack when needed.
-#[derive(Debug, Clone, Copy)]
-struct DeferredValue {
-    /// Pack that contains the value.
-    pack: PackId,
-    /// Zero-based position in the pack.
-    index: usize,
-}
-
-/// A place that needs a captured register in a cell.
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
-enum CellOpen {
-    /// A reference `CAPTURE` instruction.
-    Capture { block: usize, instr: usize },
-    /// The end of a block, before the block's exit, where a hoist needs the cell.
-    Hoisted { block: usize, reg: u8 },
-    /// The start of the function, before the entry block runs.
-    Entry { reg: u8 },
-}
-
-/// Cells of the registers that closures capture by reference.
-struct FunctionCaptures {
-    /// Cell born at each birth site.
-    open_cells: HashMap<CellOpen, CellId>,
-    /// Cells active at each raw block entry, with the register each one backs.
-    entry_cells: Box<[Vec<(u8, CellId)>]>,
-    /// Registers whose cell each raw block demands at its end.
-    block_hoists: Box<[RegSet]>,
-    /// Registers whose cell is born with the function, before the entry block runs.
-    entry_hoists: RegSet,
-}
-
-impl FunctionCaptures {
-    /// Finds which cell backs each captured register at every block entry.
-    ///
-    /// Registers never affect each other's cells, so each register that some
-    /// `CAPTURE` shares runs its own [`RegisterFlow`].
-    fn analyze(
-        slots: u8,
-        cfg: &ControlFlowGraph<RawBlock<'_>>,
-        cells: &mut Arena<Cell>,
-    ) -> Result<Self> {
-        let mut captures = Self {
-            open_cells: HashMap::default(),
-            entry_cells: vec![Vec::new(); cfg.len()].into_boxed_slice(),
-            block_hoists: vec![RegSet::new(); cfg.len()].into_boxed_slice(),
-            entry_hoists: RegSet::new(),
-        };
-
-        let captured: RegSet = cfg
-            .items()
-            .flat_map(|raw| raw.instrs.iter())
-            .filter_map(|decoded| match decoded.instr {
-                il::Instr::Capture {
-                    capture_type: CAPTURE_REF,
-                    reg,
-                } => Some(reg),
-                _ => None,
-            })
-            .collect();
-        if captured.is_empty() {
-            return Ok(captures);
-        }
-
-        for reg in &captured {
-            let mut flow = RegisterFlow::new(reg, slots, cfg);
-            let (entries, births) = flow.solve()?;
-
-            // Allocation does not make a cell active. The lifter activates each
-            // cell when it reaches the cell's birth.
-            for birth in births {
-                let cell = cells.alloc(Cell {
-                    origin: CellOrigin::CapturedRegister(reg),
-                });
-                captures.open_cells.insert(birth, cell);
-            }
-            for (block, entry) in entries.into_iter().enumerate() {
-                if let Some(site) = entry {
-                    captures.entry_cells[block].push((reg, captures.cell(site)?));
-                }
-            }
-            for block in flow.hoists.iter() {
-                captures.block_hoists[block].insert(reg);
-            }
-            if flow.entry_hoist {
-                captures.entry_hoists.insert(reg);
-            }
-        }
-
-        Ok(captures)
-    }
-
-    /// Returns the cell born at one site.
-    fn cell(&self, site: CellOpen) -> Result<CellId> {
-        self.open_cells
-            .get(&site)
-            .copied()
-            .with_context(|| format!("no cell is born at {site:?}"))
-    }
-}
-
-/// A capture related event.
-#[derive(Debug, Clone, Copy)]
-enum CellEvent {
-    /// A reference capture or a hoist. It gives birth to a cell when the
-    /// register has none, and shares the register's cell otherwise.
-    Demand(CellOpen),
-    /// A `CLOSEUPVALS` that covers the register.
-    Close,
-    /// A write to the register.
-    Write,
-}
-
-/// Where a captured register lives at one point of the function.
-///
-/// The states are ordered from [`CellState::Ended`] up to
-/// [`CellState::Celled`]. Paths meet at their lowest state. One ended path
-/// ends the register, and one path without a cell leaves it plain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum CellState {
-    /// Some path reaches the point from a `CLOSEUPVALS` with no write or
-    /// demand after it. The local that owned the cell has ended there, so
-    /// the point needs no cell.
-    Ended,
-    /// The register is a plain value on some path.
-    Plain,
-    /// The register is in a cell on every path.
-    Celled,
-}
-
-impl CellState {
-    /// Returns the state after one event.
-    const fn after(self, event: CellEvent) -> Self {
-        match (event, self) {
-            (CellEvent::Demand(_), _) => Self::Celled,
-            (CellEvent::Close, _) => Self::Ended,
-            (CellEvent::Write, Self::Ended) => Self::Plain,
-            (CellEvent::Write, state) => state,
-        }
-    }
-}
-
-/// The cell analysis of one register that closures capture by reference.
-///
-/// A demand is a reference `CAPTURE` or a hoist. Both need the register in a
-/// cell. A demand that finds the register without a cell gives birth to a new
-/// cell. A demand that finds a cell already there shares it.
-///
-/// The lifter has to know, at every block entry, whether the register is in a
-/// cell and in which one. Three steps answer that. The first and the last are
-/// forward dataflow problems with a finite lattice and monotone transfer
-/// functions, so each one reaches its fixed point:
-///
-/// 1. State. The [`CellState`] at the start and the end of every block.
-/// 2. Births. A demand that finds the register outside [`CellState::Celled`]
-///    gives birth to a new cell. This is a single scan with the states.
-/// 3. Reaching births. This is reaching definitions, where the definitions
-///    are the births. It names the cell at every celled point.
-///
-/// A cell has one birth, and the birth must dominate every place the cell is
-/// used. A join breaks this when only some of its inputs are celled, or when
-/// two different births reach it. Such a join gets a hoist at the end of its
-/// immediate dominator, and the analysis runs again. Every join is repaired
-/// at most once, so this ends too.
-struct RegisterFlow<'a, 'c> {
-    /// The captured register.
-    reg: u8,
-    /// Graph of the function's raw blocks.
-    cfg: &'a ControlFlowGraph<RawBlock<'c>>,
-    /// Events of each block body, in order.
-    events: Box<[Vec<CellEvent>]>,
-    /// Blocks that demand the register's cell at their end.
-    hoists: IndexSet<usize>,
-    /// Whether the register's cell is born with the function.
-    entry_hoist: bool,
-}
-
-impl<'a, 'c> RegisterFlow<'a, 'c> {
-    /// Collects the events of every block for one register.
-    fn new(reg: u8, slots: u8, cfg: &'a ControlFlowGraph<RawBlock<'c>>) -> Self {
-        let events = cfg
-            .nodes()
-            .map(|block| {
-                cfg[block]
-                    .instrs
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(instr, decoded)| match decoded.instr {
-                        il::Instr::Capture {
-                            capture_type: CAPTURE_REF,
-                            reg: captured,
-                        } if captured == reg => {
-                            Some(CellEvent::Demand(CellOpen::Capture { block, instr }))
-                        }
-                        il::Instr::CloseUpvals { reg: from } if from <= reg => {
-                            Some(CellEvent::Close)
-                        }
-                        other => other
-                            .written_registers(slots)
-                            .contains(&reg)
-                            .then_some(CellEvent::Write),
-                    })
-                    .collect()
-            })
-            .collect();
-        Self {
-            reg,
-            cfg,
-            events,
-            hoists: IndexSet::new(),
-            entry_hoist: false,
-        }
-    }
-
-    /// Returns the events of one block, including its hoist and the writes
-    /// of its exit.
-    fn block_events(&self, block: usize) -> impl Iterator<Item = CellEvent> + '_ {
-        let hoist = self
-            .hoists
-            .contains(block)
-            .then_some(CellEvent::Demand(CellOpen::Hoisted {
-                block,
-                reg: self.reg,
-            }));
-        let exit_write = self.cfg[block]
-            .exit_writes
-            .contains(&self.reg)
-            .then_some(CellEvent::Write);
-        self.events[block]
-            .iter()
-            .copied()
-            .chain(hoist)
-            .chain(exit_write)
-    }
-
-    /// Finds the cell at every block entry and every site that gives birth to a cell.
-    fn solve(&mut self) -> Result<(Vec<Option<CellOpen>>, Vec<CellOpen>)> {
-        let mut repaired = HashSet::default();
-        loop {
-            let (entries, births, conflicts) = self.analyze()?;
-            if conflicts.is_empty() {
-                return Ok((entries, births));
-            }
-
-            for join in conflicts {
-                ensure!(
-                    repaired.insert(join),
-                    "captured R{} still disagrees at bb{join} after hoisting its cell",
-                    self.reg
-                );
-
-                // Only the entry block has no immediate dominator.
-                match self.cfg.idoms().idom(join) {
-                    Some(dominator) => _ = self.hoists.insert(dominator),
-                    None => self.entry_hoist = true,
-                }
-            }
-        }
-    }
-
-    /// Runs the three steps once with the current hoists.
-    ///
-    /// Returns the birth of the cell at each block entry, the births in
-    /// reverse post order, and the joins that break the single birth rule.
-    #[allow(clippy::type_complexity)]
-    fn analyze(&self) -> Result<(Vec<Option<CellOpen>>, Vec<CellOpen>, Vec<usize>)> {
-        // 1. State. Where the register lives at the start and the end of
-        //    each block.
-        let entry_state = if self.entry_hoist {
-            CellState::Celled
-        } else {
-            CellState::Plain
-        };
-        let (state_in, state_out) =
-            self.forward(CellState::Celled, entry_state, Ord::min, CellState::after);
-
-        // 2. Births. The demands that find the register without a cell.
-        let entry_demand = CellOpen::Entry { reg: self.reg };
-        let mut opens = Vec::new();
-        if self.entry_hoist {
-            opens.push(entry_demand);
-        }
-        for &block in self.cfg.rpo() {
-            let mut state = state_in[block];
-            for event in self.block_events(block) {
-                if let CellEvent::Demand(site) = event
-                    && state != CellState::Celled
-                {
-                    opens.push(site);
-                }
-                state = state.after(event);
-            }
-        }
-
-        // 3. Reaching births. Which births reach the start and the end of
-        //    each block. This is a may problem.
-        let mut initial: SmallVec<[_; 2]> = SmallVec::new();
-        if self.entry_hoist {
-            initial.push(entry_demand);
-        }
-        let (cells_in, cells_out) = self.forward(
-            SmallVec::new(),
-            initial,
-            |mut a, b| {
-                for site in b {
-                    if !a.contains(&site) {
-                        a.push(site);
-                    }
-                }
-                a
-            },
-            |reaching, event| match event {
-                CellEvent::Demand(site) if opens.contains(&site) => smallvec![site],
-                _ => reaching,
-            },
-        );
-
-        let mut conflicts = Vec::new();
-        for &block in self.cfg.rpo() {
-            if state_in[block] == CellState::Ended {
-                continue;
-            }
-            let function_entry = (block == self.cfg.entry())
-                .then(|| (self.entry_hoist, self.entry_hoist.then_some(entry_demand)));
-            let inputs = function_entry
-                .into_iter()
-                .chain(self.cfg.predecessors(block).map(|predecessor| {
-                    let birth = match cells_out[predecessor].as_slice() {
-                        [site] => Some(*site),
-                        _ => None,
-                    };
-                    (state_out[predecessor] == CellState::Celled, birth)
-                }));
-
-            // A block conflicts when only some inputs are celled, or when the
-            // celled inputs bring different births.
-            //
-            // An input that more than one birth reaches lies after a join
-            // that already conflicts, so it only counts for being celled.
-            let mut any_celled = false;
-            let mut all_celled = true;
-            let mut incoming_births = SmallVec::<[CellOpen; 2]>::new();
-            for (celled, birth) in inputs {
-                any_celled |= celled;
-                all_celled &= celled;
-                if let Some(site) = birth.filter(|_| celled)
-                    && !incoming_births.contains(&site)
-                {
-                    incoming_births.push(site);
-                }
-            }
-            if any_celled && (!all_celled || incoming_births.len() > 1) {
-                conflicts.push(block);
-            }
-        }
-        if !conflicts.is_empty() {
-            return Ok((Vec::new(), Vec::new(), conflicts));
-        }
-
-        // Without conflicts, exactly one birth reaches each celled entry.
-        let entries = self
-            .cfg
-            .nodes()
-            .map(|block| {
-                if state_in[block] != CellState::Celled {
-                    return Ok(None);
-                }
-                let [site] = cells_in[block].as_slice() else {
-                    bail!("captured R{} has no single cell at bb{block}", self.reg);
-                };
-                Ok(Some(*site))
-            })
-            .collect::<Result<_>>()?;
-        Ok((entries, opens, conflicts))
-    }
-
-    /// Solves one forward dataflow problem to its fixed point.
-    ///
-    /// Every block exit starts at `initial`, which must be the identity of
-    /// `meet`. The function entry feeds `entry` into the entry block. `step`
-    /// applies one event.
-    ///
-    /// Returns the value at every block entry and every block exit.
-    fn forward<T: Clone + PartialEq>(
-        &self,
-        initial: T,
-        entry: T,
-        meet: impl Fn(T, T) -> T,
-        step: impl Fn(T, CellEvent) -> T,
-    ) -> (Vec<T>, Vec<T>) {
-        let mut ins = vec![initial.clone(); self.cfg.len()];
-        let mut outs = vec![initial.clone(); self.cfg.len()];
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for &block in self.cfg.rpo() {
-                let function_entry = (block == self.cfg.entry()).then(|| entry.clone());
-                let merged = function_entry
-                    .into_iter()
-                    .chain(
-                        self.cfg
-                            .predecessors(block)
-                            .map(|predecessor| outs[predecessor].clone()),
-                    )
-                    .fold(initial.clone(), &meet);
-                ins[block] = merged.clone();
-                let out = self.block_events(block).fold(merged, &step);
-                if outs[block] != out {
-                    outs[block] = out;
-                    changed = true;
-                }
-            }
-        }
-        (ins, outs)
-    }
 }
 
 /// Mutable state for lifting one function directly into flat IR.
@@ -464,7 +44,7 @@ struct FunctionLifter<'c> {
     /// Mutable cells owned by the function.
     cells: Arena<Cell>,
     /// Cell for each declared upvalue.
-    upvalues: Vec<CellId>,
+    upvalues: Box<[CellId]>,
     /// Function-wide reference capture facts.
     captures: FunctionCaptures,
 }
@@ -511,12 +91,12 @@ impl<'c> FunctionLifter<'c> {
             .with_context(|| format!("invalid string id {id:?}"))
     }
 
-    /// Returns the cells born with the function, each holding its parameter.
+    /// Returns the cells that open with the function, each holding its parameter.
     fn param_cells(
         &self,
         params: &[ValueId],
         bindings: &mut [DebugBinding],
-    ) -> Result<Vec<ParamCell>> {
+    ) -> Result<Box<[ParamCell]>> {
         self.captures
             .entry_hoists
             .iter()
@@ -539,10 +119,11 @@ impl<'c> FunctionLifter<'c> {
     fn lift(self, type_info: ProtoTypeInfo) -> Result<Function> {
         let mut ssa = Ssa::new(&self.graph, self.proto.max_stack_size);
         let mut packs = Arena::new();
-        let mut bindings = vec![DebugBinding::default(); self.proto.locals.len()];
+        let mut bindings =
+            vec![DebugBinding::default(); self.proto.locals.len()].into_boxed_slice();
         let mut close_loads = Vec::new();
 
-        let params: Vec<_> = (0..self.proto.num_params)
+        let params: Box<_> = (0..self.proto.num_params)
             .map(|reg| {
                 let value = ssa.alloc();
                 ssa.write_entry(reg, value);
@@ -574,36 +155,10 @@ impl<'c> FunctionLifter<'c> {
         }));
 
         let (values, aliases, phis) = ssa.finish();
-        let entry = bind_phis(&mut cfg, phis);
+        let (entry, rewrites) = transform::seal(&mut cfg, phis, &values, aliases, close_loads);
+        rewrites.apply_to_bindings(&mut bindings);
 
-        let read = resolve_aliases(&mut cfg, &values, &aliases);
-
-        // Closing a cell loads its value back into the register, which is dead
-        // when the register is never read again, as at the end of a scope.
-        let mut dead_loads = ArenaSet::new(&values);
-        dead_loads.extend(
-            close_loads
-                .into_iter()
-                .filter(|value| !read.contains(*value)),
-        );
-        for block in cfg.items_mut() {
-            block.instrs.retain(|instr| {
-                !matches!(instr, ir::Instr::LoadCell { out, .. } if dead_loads.contains(*out))
-            });
-        }
-
-        cfg = fold_select_diamonds(cfg);
-
-        for binding in &mut bindings {
-            for value in &mut binding.values {
-                *value = resolve_alias(*value, &aliases);
-            }
-            binding.values.retain(|value| !dead_loads.contains(*value));
-            binding.values.sort_unstable_by_key(|value| value.index());
-            binding.values.dedup();
-            binding.cells.sort_unstable_by_key(|cell| cell.index());
-            binding.cells.dedup();
-        }
+        let cfg = transform::fold_select_diamonds(cfg);
 
         let function = Function {
             id: self.proto.id,
@@ -650,8 +205,6 @@ struct BlockLifter<'l, 'c, 'g> {
     emitted: Vec<ir::Instr>,
     /// Pack available to an immediate variadic consumer.
     pending: Option<PendingValues>,
-    /// Register values projected only when they are read.
-    deferred: Box<[Option<DeferredValue>]>,
     /// Active cell backing each register at the current instruction.
     active_cells: Box<[Option<CellId>]>,
 }
@@ -681,7 +234,6 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
             cursor: 0,
             emitted: Vec::new(),
             pending: None,
-            deferred: vec![None; function.proto.max_stack_size as usize].into_boxed_slice(),
             active_cells,
         }
     }
@@ -789,32 +341,6 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
         self.active_cells[reg as usize]
     }
 
-    /// Projects a deferred register into its current storage.
-    fn materialize_deferred(&mut self, reg: u8) -> Option<ValueId> {
-        let deferred = self.deferred[reg as usize].take()?;
-        let out = self.value();
-        self.emitted.push(ir::Instr::Project {
-            out,
-            pack: deferred.pack,
-            index: deferred.index,
-        });
-        self.write_reg(reg, out);
-        Some(out)
-    }
-
-    /// Records all register values represented by an open pack.
-    fn defer_pack(&mut self, base: u8, pack: PackId) {
-        for reg in base..self.function.proto.max_stack_size {
-            self.deferred[reg as usize] = Some(DeferredValue {
-                pack,
-                index: (reg - base) as usize,
-            });
-            if self.active_cell(reg).is_some() {
-                self.materialize_deferred(reg);
-            }
-        }
-    }
-
     /// Associates a read value with the declaration active at this instruction.
     fn record_debug_read(&mut self, reg: u8, value: ValueId) {
         if let Some(pc) = self.current_pc()
@@ -853,11 +379,6 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
 
     /// Reads a register and emits a cell load when its storage is captured.
     fn read_reg(&mut self, reg: u8) -> ValueId {
-        if let Some(value) = self.materialize_deferred(reg) {
-            self.record_debug_read(reg, value);
-            return value;
-        }
-
         let value = match self.active_cell(reg) {
             Some(cell) => {
                 self.record_debug_cell_read(reg, cell);
@@ -888,7 +409,6 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
 
     /// Defines a register from an already emitted immutable value.
     fn write_reg(&mut self, reg: u8, value: ValueId) {
-        self.deferred[reg as usize] = None;
         self.record_debug_write(reg, value);
         match self.active_cell(reg) {
             Some(cell) => {
@@ -962,7 +482,7 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
         }
     }
 
-    /// Makes the cell born at `site` the register's active cell without initializing it.
+    /// Makes the cell opened at `site` the register's active cell without initializing it.
     fn activate_cell(&mut self, reg: u8, site: CellOpen) -> Result<CellId> {
         let cell = self.function.captures.cell(site)?;
         self.active_cells[reg as usize] = Some(cell);
@@ -970,7 +490,7 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
     }
 
     /// Returns the register's active cell. A register without one gets the
-    /// cell born at `site`, initialized with the register's current value.
+    /// cell opened at `site`, initialized with the register's current value.
     fn demand_cell(&mut self, reg: u8, site: CellOpen) -> Result<CellId> {
         if let Some(cell) = self.active_cell(reg) {
             return Ok(cell);
@@ -989,7 +509,6 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
             let Some(cell) = self.active_cell(reg) else {
                 continue;
             };
-            self.materialize_deferred(reg);
             let value = self.value();
             self.emitted.push(ir::Instr::LoadCell { out: value, cell });
             self.close_loads.push(value);
@@ -1001,7 +520,25 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
         self.active_cells[from_reg as usize..].fill(None);
     }
 
-    /// Flushes deferred values unless this instruction preserves or consumes them.
+    /// Records an open pack for the next variadic consumer.
+    ///
+    /// The values also land in registers from `base` upward. A register that is
+    /// still backed by an open cell receives its value right away, because a
+    /// closure may observe it. Luau 0.720 and older leave such cells open when
+    /// `continue` in a `repeat` loop skips the `CLOSEUPVALS` of the body.
+    fn open_results(&mut self, base: u8, pack: PackId) {
+        for reg in base..self.function.proto.max_stack_size {
+            if self.active_cell(reg).is_some() {
+                let out = self.value();
+                let index = (reg - base) as usize;
+                self.emitted.push(ir::Instr::Project { out, pack, index });
+                self.write_reg(reg, out);
+            }
+        }
+        self.pending = Some(PendingValues { base, pack });
+    }
+
+    /// Drops the pending pack unless this instruction preserves or consumes it.
     fn flush_pending_before(&mut self, instr: il::Instr) {
         let Some(pending) = self.pending else {
             return;
@@ -1256,10 +793,7 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
     fn handle_call_results(&mut self, dest: u8, count: u8, pack: PackId) -> Result<()> {
         match Count::from(count) {
             Count::Number(count) => self.write_pack(dest, count, pack),
-            Count::Variadic => {
-                self.defer_pack(dest, pack);
-                self.pending = Some(PendingValues { base: dest, pack });
-            }
+            Count::Variadic => self.open_results(dest, pack),
         }
         Ok(())
     }
@@ -1281,7 +815,6 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
             captures,
         });
         if let Some(cell) = recursive_cell {
-            self.deferred[dest as usize] = None;
             self.emitted.push(ir::Instr::OpenCell { cell, value: out });
         } else {
             self.write_reg(dest, out);
@@ -1566,10 +1099,7 @@ impl<'l, 'c, 'g> BlockLifter<'l, 'c, 'g> {
 
                 match Count::from(count) {
                     Count::Number(count) => self.write_pack(dest, count, pack),
-                    Count::Variadic => {
-                        self.defer_pack(dest, pack);
-                        self.pending = Some(PendingValues { base: dest, pack });
-                    }
+                    Count::Variadic => self.open_results(dest, pack),
                 }
             }
             il::Instr::FastCall1 { .. }
@@ -1775,646 +1305,6 @@ const fn unop_for_instr(instr: il::Instr) -> UnOp {
     }
 }
 
-/// Resolves one value through the trivial-Phi alias map.
-fn resolve_alias(mut value: ValueId, aliases: &IndexMap<ValueId, ValueId>) -> ValueId {
-    while let Some(&alias) = aliases.get(value) {
-        value = alias;
-    }
-    value
-}
-
-/// Adds each [`Phi`] to its block's params and passes its inputs along the
-/// edges into that block.
-///
-/// Returns the function's entry edge, which carries the inputs that come from
-/// the entry.
-fn bind_phis(cfg: &mut ControlFlowGraph<Block>, phis: Vec<Phi>) -> Edge {
-    let mut entry = Edge::empty(cfg.entry());
-
-    for phi in phis {
-        cfg[phi.block].params.push(phi.value);
-
-        for input in phi.inputs {
-            match input {
-                Input::Predecessor(predecessor, value) => {
-                    for edge in cfg[predecessor].exit.edges_mut() {
-                        if edge.target == phi.block {
-                            edge.params.push(value);
-                        }
-                    }
-                }
-                Input::Entry(value) => entry.params.push(value),
-            }
-        }
-    }
-
-    entry
-}
-
-/// Rewrites all block references to surviving SSA values.
-///
-/// Returns every value read by an instruction, a block exit, or an edge.
-fn resolve_aliases(
-    cfg: &mut ControlFlowGraph<Block>,
-    values: &Arena<Value>,
-    aliases: &IndexMap<ValueId, ValueId>,
-) -> ArenaSet<Value> {
-    let mut read = ArenaSet::new(values);
-    for block in cfg.items_mut() {
-        for instr in &mut block.instrs {
-            resolve_instr(instr, aliases);
-            read.extend(instr.used_values());
-        }
-        resolve_exit(&mut block.exit, aliases);
-        read.extend(block.exit.used_values());
-        for edge in block.exit.edges() {
-            read.extend(edge.params.iter().copied());
-        }
-    }
-    read
-}
-
-/// Rewrites the values an IR instruction reads.
-fn resolve_instr(instr: &mut ir::Instr, aliases: &IndexMap<ValueId, ValueId>) {
-    // Only phi values have aliases, so we don't need to resolve variables
-    // defined by instructions.
-
-    let resolve = |value: &mut ValueId| *value = resolve_alias(*value, aliases);
-    match instr {
-        ir::Instr::Const { .. }
-        | ir::Instr::GetGlobal { .. }
-        | ir::Instr::NewTable { .. }
-        | ir::Instr::VarArgs { .. }
-        | ir::Instr::Project { .. }
-        | ir::Instr::LoadCell { .. } => {}
-        ir::Instr::Copy { value, .. } | ir::Instr::Unary { value, .. } => resolve(value),
-        ir::Instr::Closure { captures, .. } => {
-            for capture in captures {
-                if let Capture::Copy(value) = capture {
-                    resolve(value);
-                }
-            }
-        }
-        ir::Instr::GetTable { table, key, .. } => {
-            resolve(table);
-            resolve(key);
-        }
-        ir::Instr::SetTable { table, key, value } => {
-            resolve(table);
-            resolve(key);
-            resolve(value);
-        }
-        ir::Instr::SetGlobal { value, .. } => resolve(value),
-        ir::Instr::Binary { lhs, rhs, .. } => {
-            resolve(lhs);
-            resolve(rhs);
-        }
-        ir::Instr::Concat { operands, .. } => operands.iter_mut().for_each(resolve),
-        ir::Instr::Select {
-            condition,
-            then_value,
-            else_value,
-            ..
-        } => {
-            resolve(condition);
-            resolve(then_value);
-            resolve(else_value);
-        }
-        ir::Instr::MakePack { head, .. } => head.iter_mut().for_each(resolve),
-        ir::Instr::Call { function, .. } => resolve(function),
-        ir::Instr::MethodCall { object, .. } => resolve(object),
-        ir::Instr::OpenCell { value, .. } | ir::Instr::StoreCell { value, .. } => resolve(value),
-        ir::Instr::SetList { table, .. } => resolve(table),
-    }
-}
-
-/// Rewrites value references in a block exit.
-fn resolve_exit(exit: &mut BlockExit, aliases: &IndexMap<ValueId, ValueId>) {
-    let resolve = |value: &mut ValueId| *value = resolve_alias(*value, aliases);
-    match exit {
-        BlockExit::Fallthrough(_)
-        | BlockExit::Jump(_)
-        | BlockExit::NumericForLoop { .. }
-        | BlockExit::Return(_) => {}
-        BlockExit::Branch { condition, .. } => resolve(condition),
-        BlockExit::NumericFor {
-            variable,
-            start,
-            end,
-            step,
-            ..
-        } => {
-            resolve(variable);
-            resolve(start);
-            resolve(end);
-            resolve(step);
-        }
-        BlockExit::GenericFor {
-            variables, values, ..
-        } => {
-            variables.iter_mut().for_each(resolve);
-            values.iter_mut().for_each(resolve);
-        }
-        BlockExit::GenericForLoop { variables, .. } => {
-            variables.iter_mut().for_each(resolve);
-        }
-    }
-}
-
-/// Returns the first target after a chain of empty unconditional blocks.
-///
-/// The chain stops before it reaches `end` or any later block. A cyclic chain
-/// is left unchanged so threading cannot choose an arbitrary block from the
-/// cycle.
-fn bounded_threaded_target(blocks: &[RawBlock], target: usize, end: usize) -> usize {
-    let mut current = target;
-    let mut visited = IndexSet::default();
-
-    while visited.insert(current) {
-        let block = &blocks[current];
-        if !block.instrs.is_empty() || !block.exit_writes.is_empty() {
-            return current;
-        }
-
-        current = match block.exit {
-            RawBlockExit::Jump(next) | RawBlockExit::Fallthrough(next)
-                if next != current && next < end =>
-            {
-                next
-            }
-            _ => return current,
-        };
-    }
-
-    target
-}
-
-/// Rewrites actual CFG successors through precomputed empty-block targets.
-fn thread_raw_exit(blocks: &[RawBlock], exit: &mut RawBlockExit, targets: &[usize]) {
-    let thread = |target: &mut usize| *target = targets[*target];
-
-    match exit {
-        RawBlockExit::Jump(target) | RawBlockExit::Fallthrough(target) => thread(target),
-        RawBlockExit::CondJump {
-            then_block,
-            else_block,
-            ..
-        } => {
-            thread(then_block);
-            thread(else_block);
-        }
-        RawBlockExit::FornPrep {
-            body_block,
-            exit_block,
-            ..
-        }
-        | RawBlockExit::FornLoop {
-            body_block,
-            exit_block,
-            ..
-        }
-        | RawBlockExit::ForgPrep {
-            body_block,
-            exit_block,
-            ..
-        }
-        | RawBlockExit::ForgLoop {
-            body_block,
-            exit_block,
-            ..
-        } => {
-            // The body is not `thread`ed like regular jumps, as it could lead to
-            // body blocks 'disappearing' therefore misstructuring.
-            //
-            // The simplest case is
-            // ```luau
-            // for i, v in t do
-            //     break
-            // end
-            // ```
-            //
-            // The body looks like it could be threaded, as it only jumps to the exit.
-            // Instead, body blocks are _still_ threaded, but bounded by the exit.
-            *body_block = bounded_threaded_target(blocks, *body_block, *exit_block);
-            thread(exit_block);
-        }
-
-        RawBlockExit::Return { .. } => {}
-    }
-}
-
-/// Threads every raw CFG edge through empty unconditional blocks.
-fn thread_raw_jumps(blocks: &mut [RawBlock]) {
-    let targets: Vec<_> = (0..blocks.len())
-        .map(|target| bounded_threaded_target(blocks, target, blocks.len()))
-        .collect();
-
-    let exits: Vec<_> = blocks
-        .iter()
-        .map(|block| {
-            let mut exit = block.exit.clone();
-            thread_raw_exit(blocks, &mut exit, &targets);
-            exit
-        })
-        .collect();
-    for (block, exit) in blocks.iter_mut().zip(exits) {
-        block.exit = exit;
-    }
-}
-
-/// Rewrites raw block targets after blocks are removed or merged.
-fn remap_raw_exit(exit: &mut RawBlockExit, old_to_new: &[Option<usize>]) {
-    for target in raw_exit_references_mut(exit) {
-        *target = old_to_new[*target].expect("referenced raw block must have a dense index");
-    }
-}
-
-/// Returns every block referenced by a raw exit.
-fn raw_exit_references_mut(exit: &mut RawBlockExit) -> SmallVec<[&mut usize; 2]> {
-    match exit {
-        RawBlockExit::Jump(target) | RawBlockExit::Fallthrough(target) => smallvec![target],
-        RawBlockExit::CondJump {
-            then_block,
-            else_block,
-            ..
-        }
-        | RawBlockExit::FornPrep {
-            body_block: then_block,
-            exit_block: else_block,
-            ..
-        }
-        | RawBlockExit::FornLoop {
-            body_block: then_block,
-            exit_block: else_block,
-            ..
-        }
-        | RawBlockExit::ForgPrep {
-            body_block: then_block,
-            exit_block: else_block,
-            ..
-        }
-        | RawBlockExit::ForgLoop {
-            body_block: then_block,
-            exit_block: else_block,
-            ..
-        } => smallvec![then_block, else_block],
-        RawBlockExit::Return { .. } => SmallVec::new(),
-    }
-}
-
-/// Merges each block into its predecessor when it has no other way in and
-/// directly follows that predecessor in bytecode order.
-///
-/// The latch of a `for` loop stays its own block, which holds only the loop
-/// instruction.
-fn merge_raw_chains(blocks: &mut Vec<RawBlock<'_>>) {
-    // luau-compile producing V5 bytecode will generate a jump when it inlines
-    // a function, even though the two blocks could have been one block.
-
-    // The entry is referenced by the function itself.
-    let mut references = vec![0usize; blocks.len()];
-    references[0] = 1;
-    for block in blocks.iter_mut() {
-        for target in raw_exit_references_mut(&mut block.exit) {
-            references[*target] += 1;
-        }
-    }
-
-    let mut write = 0;
-    let mut old_to_new = vec![None; blocks.len()];
-    for read in 0..blocks.len() {
-        // We're avoiding borrow checking or allocs by splitting.
-        let (kept, rest) = blocks.split_at_mut(read);
-        let block = &mut rest[0];
-
-        if let Some(previous) = kept[..write].last_mut()
-            && let RawBlockExit::Jump(target) | RawBlockExit::Fallthrough(target) = previous.exit
-            && target == read
-            && previous.exit_writes.is_empty()
-            && references[read] == 1
-            && !matches!(
-                block.exit,
-                RawBlockExit::FornLoop { .. } | RawBlockExit::ForgLoop { .. }
-            )
-        {
-            previous.instrs.to_mut().extend_from_slice(&block.instrs);
-            // `block` is dead after this and gets truncated away, so swapping
-            // avoids needing `Default` or `Clone` on these fields.
-            std::mem::swap(&mut previous.exit_writes, &mut block.exit_writes);
-            std::mem::swap(&mut previous.exit, &mut block.exit);
-            previous.exit_pc = block.exit_pc;
-        } else {
-            old_to_new[read] = Some(write);
-            blocks.swap(write, read);
-            write += 1;
-        }
-    }
-    blocks.truncate(write);
-
-    for block in blocks.iter_mut() {
-        remap_raw_exit(&mut block.exit, &old_to_new);
-    }
-}
-
-/// Removes unreachable raw blocks and merges straight-line chains while retaining bytecode order.
-fn reachable_raw_blocks<'p>(proto: &'p Proto) -> Result<Vec<RawBlock<'p>>> {
-    let raw_blocks = build_raw_from_proto(proto)?;
-    ensure!(!raw_blocks.is_empty(), "function contains no basic blocks");
-
-    // The first reachable retain drops dead fallthroughs we created
-    // earlier.
-    let mut raw_blocks = retain_reachable(raw_blocks)?;
-    thread_raw_jumps(&mut raw_blocks);
-    let mut raw_blocks = retain_reachable(raw_blocks)?;
-
-    merge_raw_chains(&mut raw_blocks);
-    Ok(raw_blocks)
-}
-
-/// Keeps the raw blocks that the entry reaches, in bytecode order.
-fn retain_reachable(raw_blocks: Vec<RawBlock<'_>>) -> Result<Vec<RawBlock<'_>>> {
-    let mut reachable = IndexSet::default();
-    let mut pending = VecDeque::from([0]);
-    while let Some(block) = pending.pop_front() {
-        if !reachable.insert(block) {
-            continue;
-        }
-        for target in raw_blocks[block].exit.targets() {
-            ensure!(
-                target < raw_blocks.len(),
-                "raw bb{block} targets invalid bb{target}"
-            );
-            pending.push_back(target);
-        }
-    }
-
-    let mut old_to_new = vec![None; raw_blocks.len()];
-    let mut next = 0;
-    for (old, item) in old_to_new.iter_mut().enumerate() {
-        if reachable.contains(old) {
-            *item = Some(next);
-            next += 1;
-        }
-    }
-
-    Ok(raw_blocks
-        .into_iter()
-        .enumerate()
-        .filter_map(|(old, mut block)| {
-            reachable.contains(old).then(|| {
-                remap_raw_exit(&mut block.exit, &old_to_new);
-                block
-            })
-        })
-        .collect())
-}
-
-/// Folds the diamond that Luau emits for a comparison used as a value into
-/// one [Select](ir::Instr::Select) instruction.
-///
-/// Luau writes such a value with a conditional jump into the pair
-/// `LOADB R false +1` and `LOADB R true`. After lifting, each `LOADB` is an
-/// arm that holds one boolean constant and passes it to the same join.
-/// That is the only shape this folds. Diamonds with any other arms, such as
-/// if-expressions, stay as they are.
-///
-/// # The problem
-/// Under normal circumstances such shapes are handled fine, through
-/// the `folding` module. However, because LOADB can jump on its own,
-/// it creates more blocks. Because `folding` does not work cross-block,
-/// this effectively forces the region structurer to later (possibly)
-/// miss some conditions or decisions and duplicate blocks as a result.
-///
-/// # Example
-///
-/// ```text
-/// bb1(%v9, %v20):
-///     %v7 = copy %v3
-///     %v8 = const 5
-///     %v10 = lt %v9, %v8
-///     branch %v10, bb3, bb2
-///
-/// bb2:
-///     %v11 = const false
-///     jump bb4(%v11)
-///
-/// bb3:
-///     %v12 = const true
-///     fallthrough bb4(%v12)
-///
-/// bb4(%v13):
-///     %q2 = pack [%v13]
-///     %q3 = call %v7(%q2)
-///     %v15 = project %q3, 0
-///     branch %v15, bb5, bb9
-/// ```
-///
-/// Above FIR snippet is somewhat equivalent to this:
-///
-/// ```luau
-/// if v7(v9 < 5) then
-/// ```
-///
-/// If this were to appear as a loop guard, it wouldn't be structured
-/// prettily. The intended shape after this transformation is:
-///
-/// ```text
-/// bb1(%v9, %v20):
-///     %v7 = copy %v3
-///     %v8 = const 5
-///     %v10 = lt %v9, %v8
-///     %v11 = const false
-///     %v12 = const true
-///     %v13 = select %v10, %v12, %v11
-///     %q2 = pack [%v13]
-///     %q3 = call %v7(%q2)
-///     %v15 = project %q3, 0
-///     branch %v15, bb5, bb9
-/// ```
-///
-/// The diamond was replaced with a single select.
-fn fold_select_diamonds(cfg: ControlFlowGraph<Block>) -> ControlFlowGraph<Block> {
-    let mut predecessors: Vec<SmallVec<[usize; 2]>> = cfg
-        .nodes()
-        .map(|block| cfg.predecessors(block).collect())
-        .collect();
-    let mut blocks: Vec<Option<Block>> = cfg.into_items().map(Some).collect();
-
-    for head in 0..blocks.len() {
-        // The head takes over the exit of the join, which can branch into
-        // another diamond, as in `f(a < b, c < d)`.
-        while let Some(diamond) = SelectDiamond::find(&blocks, &predecessors, head) {
-            diamond.fold(&mut blocks, &mut predecessors);
-        }
-    }
-
-    // The folds leave the graph out of date in two ways.
-    //
-    // `ControlFlowGraph` computes its successor and predecessor lists once,
-    // when it is built, and keeps them in dense, immutable storage (CSR) for
-    // speed. Each fold gave its head the successors of the join, and those
-    // successors are now reached from the head. Only a new graph has the
-    // right lists.
-    //
-    // The folded arms and joins are unreachable now. The passes after
-    // lifting expect every block to be reachable and every predecessor to
-    // be a real way into its block. `Storage`, `Folding` and materialization
-    // walk every block, and the region structurer reads every predecessor.
-    // So the new graph holds only the kept blocks, renumbered.
-    compact_blocks(blocks)
-}
-
-/// A `LOADB` diamond found by [`fold_select_diamonds`].
-struct SelectDiamond {
-    head: usize,
-    then_arm: BoolArm,
-    else_arm: BoolArm,
-    join: usize,
-}
-
-impl SelectDiamond {
-    /// Returns the diamond that `head` branches into, if there is one.
-    fn find(
-        blocks: &[Option<Block>],
-        predecessors: &[SmallVec<[usize; 2]>],
-        head: usize,
-    ) -> Option<Self> {
-        let BlockExit::Branch {
-            then_edge,
-            else_edge,
-            ..
-        } = &blocks[head].as_ref()?.exit
-        else {
-            return None;
-        };
-        let then_arm = BoolArm::find(blocks, predecessors, head, then_edge.target)?;
-        let else_arm = BoolArm::find(blocks, predecessors, head, else_edge.target)?;
-
-        let join = then_arm.join;
-        let join_predecessors = &predecessors[join];
-        let is_diamond = then_arm.block != else_arm.block
-            && else_arm.join == join
-            && then_arm.constant != else_arm.constant
-            && join != head
-            && blocks[join].as_ref()?.params.len() == 1
-            && join_predecessors.len() == 2
-            && join_predecessors.contains(&then_arm.block)
-            && join_predecessors.contains(&else_arm.block);
-
-        is_diamond.then_some(Self {
-            head,
-            then_arm,
-            else_arm,
-            join,
-        })
-    }
-
-    /// Moves both arms and the join into the head, with the join param
-    /// defined by a select over the two constants.
-    fn fold(self, blocks: &mut [Option<Block>], predecessors: &mut [SmallVec<[usize; 2]>]) {
-        let then_arm = blocks[self.then_arm.block].take().expect("found above");
-        let else_arm = blocks[self.else_arm.block].take().expect("found above");
-        let join = blocks[self.join].take().expect("found above");
-        let head = blocks[self.head].as_mut().expect("found above");
-
-        let BlockExit::Branch { condition, .. } = &head.exit else {
-            unreachable!("the head of a diamond branches");
-        };
-        let select = ir::Instr::Select {
-            out: join.params[0],
-            condition: *condition,
-            then_value: self.then_arm.out,
-            else_value: self.else_arm.out,
-        };
-
-        head.instrs.extend(then_arm.instrs);
-        head.instrs.extend(else_arm.instrs);
-        head.instrs.push(select);
-        head.instrs.extend(join.instrs);
-        head.outputs.extend(join.outputs);
-        head.exit = join.exit;
-
-        for target in head.exit.targets() {
-            for predecessor in &mut predecessors[target] {
-                if *predecessor == self.join {
-                    *predecessor = self.head;
-                }
-            }
-        }
-    }
-}
-
-/// An arm of a [`SelectDiamond`]. It is a lifted `LOADB`.
-struct BoolArm {
-    block: usize,
-    out: ValueId,
-    constant: bool,
-    join: usize,
-}
-
-impl BoolArm {
-    /// Returns the arm at `block` if it only loads one boolean constant and
-    /// passes it on, and `head` is the only way into it.
-    fn find(
-        blocks: &[Option<Block>],
-        predecessors: &[SmallVec<[usize; 2]>],
-        head: usize,
-        block: usize,
-    ) -> Option<Self> {
-        let arm = blocks[block].as_ref()?;
-        let [
-            ir::Instr::Const {
-                out,
-                value: ir::Constant::Bool(constant),
-            },
-        ] = arm.instrs.as_slice()
-        else {
-            return None;
-        };
-        let (BlockExit::Jump(edge) | BlockExit::Fallthrough(edge)) = &arm.exit else {
-            return None;
-        };
-
-        let is_arm = predecessors[block].as_slice() == [head]
-            && arm.params.is_empty()
-            && arm.outputs.is_empty()
-            && edge.params == [*out];
-
-        is_arm.then_some(Self {
-            block,
-            out: *out,
-            constant: *constant,
-            join: edge.target,
-        })
-    }
-}
-
-/// Drops the folded blocks and renumbers the edges of the rest.
-fn compact_blocks(blocks: Vec<Option<Block>>) -> ControlFlowGraph<Block> {
-    let mut renumbered = vec![None; blocks.len()];
-    let mut kept = Vec::with_capacity(blocks.len());
-    for (old, block) in blocks.into_iter().enumerate() {
-        if let Some(block) = block {
-            renumbered[old] = Some(kept.len());
-            kept.push(block);
-        }
-    }
-
-    let renumber = |target: &mut usize| {
-        *target = renumbered[*target].expect("edges only reach kept blocks");
-    };
-    for block in &mut kept {
-        for edge in block.exit.edges_mut() {
-            renumber(&mut edge.target);
-        }
-    }
-
-    ControlFlowGraph::from_nodes_and_exits(kept.into_iter().map(|block| {
-        let targets = block.exit.targets();
-        (block, targets)
-    }))
-}
-
 /// Resolves one proto's debug strings from its disassembled chunk.
 fn resolve_debug(proto: &Proto, chunk: &Chunk) -> Result<Debug> {
     let name = proto
@@ -2492,11 +1382,7 @@ impl UnitLifter {
 
     fn lift_function(&self, index: usize, type_info: ProtoTypeInfo) -> Result<Function> {
         let proto = &self.chunk.protos[index];
-        let raw_blocks = reachable_raw_blocks(proto)?;
-        let cfg = ControlFlowGraph::from_nodes_and_exits(raw_blocks.into_iter().map(|block| {
-            let targets = block.exit.targets();
-            (block, targets)
-        }));
+        let cfg = transform::build_cfg(proto)?;
         FunctionLifter::new(proto, &self.chunk, cfg)?.lift(type_info)
     }
 

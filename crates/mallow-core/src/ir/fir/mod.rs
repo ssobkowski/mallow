@@ -684,17 +684,17 @@ pub struct Function {
     /// Type info sourced from the bytecode.
     pub type_info: ProtoTypeInfo,
     /// FIR identities associated with each entry in [`Debug::locals`].
-    pub bindings: Vec<DebugBinding>,
+    pub bindings: Box<[DebugBinding]>,
     /// Parameters in source order.
-    pub params: Vec<ValueId>,
+    pub params: Box<[ValueId]>,
     /// The entry edge of this function.
     pub entry: Edge,
     /// Parameter cells opened before the entry block runs.
-    pub param_cells: Vec<ParamCell>,
+    pub param_cells: Box<[ParamCell]>,
     /// Whether the function accepts variadic arguments.
     pub is_vararg: bool,
     /// Declared upvalue cells in slot order.
-    pub upvalues: Vec<CellId>,
+    pub upvalues: Box<[CellId]>,
     /// Immutable values owned by this function.
     pub values: Arena<Value>,
     /// Value packs owned by this function.

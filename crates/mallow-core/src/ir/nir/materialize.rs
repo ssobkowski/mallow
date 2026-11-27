@@ -39,7 +39,7 @@ pub(crate) fn materialize(
         target.cells = source.cells;
     }
     result.debug = function.debug;
-    result.upvalues = function.upvalues;
+    result.upvalues = function.upvalues.into();
     Ok(result)
 }
 

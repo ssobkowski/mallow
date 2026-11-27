@@ -778,6 +778,8 @@ fn choose_string_style(value: &ByteString) -> StringStyle {
 
 #[cfg(test)]
 mod tests {
+    use indoc::indoc;
+
     use super::{
         AstPrinter, StringStyle, choose_string_style, escape_bytes, escaped_len, long_string_level,
         long_string_text, print,
@@ -785,7 +787,6 @@ mod tests {
     use crate::ast::{Block, Expr, Identifier, Literal, Stmt, Type, TypePrecedence, Typed};
     use crate::common::ByteString;
     use crate::operator::{BinOp, UnOp};
-    use indoc::indoc;
 
     fn render_type(ty: &Type) -> String {
         let mut printer = AstPrinter::new();

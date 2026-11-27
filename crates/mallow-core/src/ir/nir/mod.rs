@@ -494,7 +494,7 @@ pub(crate) struct Function {
     /// Source information preserved from the bytecode proto.
     pub(crate) debug: Debug,
     /// NIR identities associated with each entry in [`Debug::locals`].
-    pub(crate) bindings: Vec<DebugBinding>,
+    pub(crate) bindings: Box<[DebugBinding]>,
     /// Source-representable locals.
     pub(crate) locals: Arena<Local>,
     /// First-class pack locals.

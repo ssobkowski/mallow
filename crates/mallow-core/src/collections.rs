@@ -4,6 +4,7 @@ use std::borrow::Borrow;
 use std::fmt;
 use std::iter::FusedIterator;
 use std::marker::PhantomData;
+use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Sub};
 
 use id_arena::{Arena, ArenaBehavior, DefaultArenaBehavior, Id};
 pub(crate) use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -373,6 +374,49 @@ impl RegSet {
 
     pub fn iter(&self) -> RegSetIter<'_> {
         RegSetIter(IndexSetIter::new(&self.0))
+    }
+}
+
+impl BitOr for RegSet {
+    type Output = Self;
+
+    /// Returns the registers in either set.
+    fn bitor(mut self, other: Self) -> Self {
+        self |= other;
+        self
+    }
+}
+
+impl BitOrAssign for RegSet {
+    fn bitor_assign(&mut self, other: Self) {
+        self.union_with(&other);
+    }
+}
+
+impl BitAnd for RegSet {
+    type Output = Self;
+
+    /// Returns the registers in both sets.
+    fn bitand(mut self, other: Self) -> Self {
+        self &= other;
+        self
+    }
+}
+
+impl BitAndAssign for RegSet {
+    fn bitand_assign(&mut self, other: Self) {
+        for (a, b) in self.0.iter_mut().zip(other.0) {
+            *a &= b;
+        }
+    }
+}
+
+impl Sub for RegSet {
+    type Output = Self;
+
+    /// Returns the registers of `self` that are not in `other`.
+    fn sub(self, other: Self) -> Self {
+        self.difference(&other)
     }
 }
 
