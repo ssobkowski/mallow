@@ -467,10 +467,10 @@ mod tests {
             src: 0,
             dst: 1,
             bindings: {
-                let formal_0 = values.alloc(Value);
-                let formal_1 = values.alloc(Value);
-                let actual_0 = values.alloc(Value);
-                let actual_1 = values.alloc(Value);
+                let formal_0 = values.alloc(Value::default());
+                let formal_1 = values.alloc(Value::default());
+                let actual_0 = values.alloc(Value::default());
+                let actual_1 = values.alloc(Value::default());
                 vec![(formal_0, actual_0), (formal_1, actual_1)]
             },
             color: "#2196F3",

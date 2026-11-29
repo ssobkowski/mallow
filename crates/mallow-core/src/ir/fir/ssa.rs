@@ -96,19 +96,29 @@ impl<'g, G: GraphView<Node = usize>> Ssa<'g, G> {
     /// Allocates an immutable value identity.
     #[must_use]
     pub fn alloc(&mut self) -> ValueId {
-        self.values.alloc(Value)
+        self.values.alloc(Value::default())
     }
 
     /// Stores a register value at the entry block, without creating
     /// a "SSA Identity" for it yet.
     pub fn write_entry(&mut self, reg: u8, value: ValueId) {
+        self.record_register(reg, value);
         self.entry_registers[reg as usize] = Some(value);
     }
 
     /// Writes one register version in one block.
     pub fn write_reg(&mut self, block: usize, reg: u8, value: ValueId) {
+        self.record_register(reg, value);
         let index = self.register_index(block, reg);
         self.registers[index] = Some(value);
+    }
+
+    /// Records the register that first held a value.
+    ///
+    /// A version read from a predecessor is written again into the same
+    /// register of the reading block, so only the first write is kept.
+    fn record_register(&mut self, reg: u8, value: ValueId) {
+        self.values[value].register.get_or_insert(reg);
     }
 
     /// Reads one register version in one block.

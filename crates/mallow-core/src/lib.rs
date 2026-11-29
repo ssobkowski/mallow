@@ -307,7 +307,7 @@ fn emit_source_ast(
 
     ir::nir::passes::run(&mut nested_unit);
     for function in nested_unit.functions_mut() {
-        ir::nir::materialize::destroy_ssa(function);
+        ir::nir::destruct::destroy_ssa(function);
     }
     emitter::emit_ast(nested_unit, &types, options)
 }

@@ -1,5 +1,6 @@
 //! Nested intermediate representation used after control-flow recognition.
 
+pub(crate) mod destruct;
 pub(crate) mod materialize;
 pub(crate) mod passes;
 pub(crate) mod visitor;
@@ -28,6 +29,10 @@ pub(crate) type PackLocalId = Id<PackLocal>;
 pub(crate) struct Local {
     /// Canonical FIR value represented by this local.
     pub(crate) source: ValueId,
+    /// Register that held the FIR value, as in [`fir::Value::register`].
+    ///
+    /// [`fir::Value::register`]: crate::ir::fir::Value::register
+    pub(crate) register: Option<u8>,
 }
 
 /// One materialized pack with FIR provenance.

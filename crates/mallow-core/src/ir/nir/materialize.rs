@@ -5,7 +5,6 @@ use std::cell::RefCell;
 use anyhow::{Result, bail};
 use id_arena::Arena;
 
-use super::visitor::VisitorMut;
 use super::*;
 use crate::collections::{ArenaSet, HashMap, HashSet, IndexMap, IndexSet};
 use crate::ir::fir::folding::Folding;
@@ -41,38 +40,6 @@ pub(crate) fn materialize(
     result.debug = function.debug;
     result.upvalues = function.upvalues.into();
     Ok(result)
-}
-
-/// Unifies NIR symbols which point to the same underlying storage.
-pub(crate) fn destroy_ssa(function: &mut Function) {
-    let mut locals_by_source = HashMap::default();
-    let replacements: IndexMap<_, _> = function
-        .locals
-        .iter()
-        .map(|(local, data)| {
-            let replacement = *locals_by_source.entry(data.source).or_insert(local);
-            (local, replacement)
-        })
-        .collect();
-
-    let mut rewriter = LocalRewriter {
-        replacements: &replacements,
-    };
-    for parameter in &mut function.params {
-        rewriter.visit_local(parameter);
-    }
-    for local in function.cell_locals.values_mut() {
-        rewriter.visit_local(local);
-    }
-    for binding in &mut function.bindings {
-        for local in &mut binding.locals {
-            rewriter.visit_local(local);
-        }
-        binding.locals.sort_unstable_by_key(|local| local.index());
-        binding.locals.dedup();
-    }
-    rewriter.visit_stmts(&mut function.prologue);
-    rewriter.visit_region(&mut function.body);
 }
 
 /// Describes the underlying storage required by one FIR function.
@@ -291,18 +258,6 @@ fn collect_statement_blocks(shape: &Shape, blocks: &mut IndexSet<usize>) {
     }
 }
 
-/// Rewrites SSA local references to their shared storage locals.
-struct LocalRewriter<'a> {
-    /// Shared storage local for every SSA local.
-    replacements: &'a IndexMap<LocalId, LocalId>,
-}
-
-impl VisitorMut for LocalRewriter<'_> {
-    fn visit_local(&mut self, local: &mut LocalId) {
-        *local = self.replacements[*local];
-    }
-}
-
 /// State used while converting FIR references into NIR identities.
 struct Materializer<'f> {
     /// FIR function being converted.
@@ -360,9 +315,10 @@ impl<'a> Materializer<'a> {
         let values = function
             .values
             .iter()
-            .map(|(value, _)| {
+            .map(|(value, data)| {
                 let source = ssa.storage(value);
-                (value, locals.alloc(Local { source }))
+                let register = data.register;
+                (value, locals.alloc(Local { source, register }))
             })
             .collect();
 
