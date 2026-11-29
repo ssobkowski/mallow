@@ -407,14 +407,17 @@ fn retain_reachable(raw_blocks: Vec<RawBlock<'_>>) -> Result<Vec<RawBlock<'_>>> 
         .collect())
 }
 
-/// Folds the diamond that Luau emits for a comparison used as a value into
-/// one [Select](ir::Instr::Select) instruction.
+/// Folds a diamond whose arms only compute a value into one
+/// [Select](ir::Instr::Select) instruction.
 pub(super) fn fold_select_diamonds(cfg: ControlFlowGraph<Block>) -> ControlFlowGraph<Block> {
-    // Luau writes such a value with a conditional jump into the pair
-    // `LOADB R false +1` and `LOADB R true`. After lifting, each `LOADB` is an
-    // arm that holds one boolean constant and passes it to the same join.
-    // That is the only shape this folds. Diamonds with any other arms, such as
-    // if-expressions, stay as they are.
+    // Luau writes a comparison used as a value with a conditional jump into
+    // the pair `LOADB R false +1` and `LOADB R true`. It writes an
+    // if-expression such as `if c then {} else not x` with the same shape.
+    // After lifting, each arm computes one value and passes it to the same
+    // join. This folds the diamond when both arms are side-effect free, as
+    // described in [`ir::Instr::is_side_effect_free`]. Running such an arm on
+    // the path that did not take it changes nothing the program can see, so
+    // the head can run both arms.
     //
     // Under normal circumstances such shapes are handled fine, through
     // the `folding` module. However, because LOADB can jump on its own,
@@ -499,11 +502,11 @@ pub(super) fn fold_select_diamonds(cfg: ControlFlowGraph<Block>) -> ControlFlowG
     compact_blocks(blocks)
 }
 
-/// A `LOADB` diamond found by [`fold_select_diamonds`].
+/// A diamond found by [`fold_select_diamonds`].
 struct SelectDiamond {
     head: usize,
-    then_arm: BoolArm,
-    else_arm: BoolArm,
+    then_arm: SelectArm,
+    else_arm: SelectArm,
     join: usize,
 }
 
@@ -522,14 +525,13 @@ impl SelectDiamond {
         else {
             return None;
         };
-        let then_arm = BoolArm::find(blocks, predecessors, head, then_edge.target)?;
-        let else_arm = BoolArm::find(blocks, predecessors, head, else_edge.target)?;
+        let then_arm = SelectArm::find(blocks, predecessors, head, then_edge.target)?;
+        let else_arm = SelectArm::find(blocks, predecessors, head, else_edge.target)?;
 
         let join = then_arm.join;
         let join_predecessors = &predecessors[join];
         let is_diamond = then_arm.block != else_arm.block
             && else_arm.join == join
-            && then_arm.constant != else_arm.constant
             && join != head
             && blocks[join].as_ref()?.params.len() == 1
             && join_predecessors.len() == 2
@@ -545,7 +547,7 @@ impl SelectDiamond {
     }
 
     /// Moves both arms and the join into the head, with the join param
-    /// defined by a select over the two constants.
+    /// defined by a select over the values of the two arms.
     fn fold(self, blocks: &mut [Option<Block>], predecessors: &mut [SmallVec<[usize; 2]>]) {
         let then_arm = blocks[self.then_arm.block].take().expect("found above");
         let else_arm = blocks[self.else_arm.block].take().expect("found above");
@@ -579,17 +581,18 @@ impl SelectDiamond {
     }
 }
 
-/// An arm of a [`SelectDiamond`]. It is a lifted `LOADB`.
-struct BoolArm {
+/// An arm of a [`SelectDiamond`]. It computes the value it passes to the
+/// join, such as a lifted `LOADB`.
+struct SelectArm {
     block: usize,
     out: ValueId,
-    constant: bool,
     join: usize,
 }
 
-impl BoolArm {
-    /// Returns the arm at `block` if it only loads one boolean constant and
-    /// passes it on, and `head` is the only way into it.
+impl SelectArm {
+    /// Returns the arm at `block` if it only runs side-effect free
+    /// instructions and passes one value on, and `head` is the only way
+    /// into it.
     fn find(
         blocks: &[Option<Block>],
         predecessors: &[SmallVec<[usize; 2]>],
@@ -597,28 +600,21 @@ impl BoolArm {
         block: usize,
     ) -> Option<Self> {
         let arm = blocks[block].as_ref()?;
-        let [
-            ir::Instr::Const {
-                out,
-                value: ir::Constant::Bool(constant),
-            },
-        ] = arm.instrs.as_slice()
-        else {
+        let (BlockExit::Jump(edge) | BlockExit::Fallthrough(edge)) = &arm.exit else {
             return None;
         };
-        let (BlockExit::Jump(edge) | BlockExit::Fallthrough(edge)) = &arm.exit else {
+        let [out] = edge.params.as_slice() else {
             return None;
         };
 
         let is_arm = predecessors[block].as_slice() == [head]
             && arm.params.is_empty()
             && arm.outputs.is_empty()
-            && edge.params == [*out];
+            && arm.instrs.iter().all(ir::Instr::is_side_effect_free);
 
         is_arm.then_some(Self {
             block,
             out: *out,
-            constant: *constant,
             join: edge.target,
         })
     }

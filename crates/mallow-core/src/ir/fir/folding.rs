@@ -357,6 +357,15 @@ impl Item<'_> {
         }
     }
 
+    /// Returns whether running this item on a path that does not need it
+    /// changes nothing the program can see.
+    fn is_side_effect_free(&self) -> bool {
+        match self {
+            Self::Instr(_, instr) => instr.is_side_effect_free(),
+            Self::Constructor { .. } => false,
+        }
+    }
+
     /// Returns the pack defined by this item.
     fn defined_pack(&self) -> Option<PackId> {
         match self {
@@ -443,6 +452,7 @@ impl BlockFolding {
                 block: block_id,
                 spans: &spans,
                 folding: Self::new(function, block_id),
+                is_lazy: false,
             };
             builder.walk(&items, &block.exit);
             let folding = builder.folding;
@@ -636,6 +646,9 @@ struct TreeBuilder<'w> {
     spans: &'w [ConstructorSpan],
     /// Trees found so far.
     folding: BlockFolding,
+    /// Whether the node being built sits under a lazy operand, as in the
+    /// arm of a select.
+    is_lazy: bool,
 }
 
 impl TreeBuilder<'_> {
@@ -727,9 +740,14 @@ impl TreeBuilder<'_> {
                     if self.is_folded(value) {
                         continue;
                     }
-                    if eval == Eval::Eager && self.can_fold_top(stack, value) {
+                    let is_lazy = self.is_lazy || eval == Eval::Lazy;
+                    let can_fold = self.can_fold_top(stack, value)
+                        && (!is_lazy || stack.top(0).is_some_and(Item::is_side_effect_free));
+                    if can_fold {
                         self.folding.values.insert(value);
+                        let outer = std::mem::replace(&mut self.is_lazy, is_lazy);
                         self.fold_top(stack);
+                        self.is_lazy = outer;
                     }
                 }
                 Slot::Pack(pack) => {

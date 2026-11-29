@@ -33,7 +33,15 @@ pub type PackId = Id<Pack>;
 
 /// One immutable IR value identity.
 #[derive(Debug, Clone, Default)]
-pub struct Value;
+pub struct Value {
+    /// Register that first held the value in the bytecode.
+    ///
+    /// Values held by one register are usually versions of one source
+    /// variable. NIR uses this to give such values one source local when
+    /// their lifetimes do not overlap. A value which only ever lives in a
+    /// cell has no register.
+    pub register: Option<u8>,
+}
 
 /// Metadata for one IR value pack.
 #[derive(Debug, Clone, Default)]
@@ -192,6 +200,23 @@ pub enum Instr {
 }
 
 impl Instr {
+    /// Returns whether running this instruction on a path that does not need
+    /// it changes nothing the program can see.
+    ///
+    /// Such an instruction cannot raise an error, call a metamethod or write
+    /// to anything that already exists. A new table or closure is fresh, so
+    /// nothing else can reach it.
+    pub(crate) fn is_side_effect_free(&self) -> bool {
+        matches!(
+            self,
+            Self::Const { .. }
+                | Self::Copy { .. }
+                | Self::NewTable { .. }
+                | Self::Closure { .. }
+                | Self::Unary { op: UnOp::Not, .. }
+        )
+    }
+
     /// Returns the value defined by this instruction, if it exists.
     #[inline]
     pub(crate) fn defined_value(&self) -> Option<ValueId> {
