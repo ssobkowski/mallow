@@ -1240,7 +1240,7 @@ dependencies = [
 
 [[package]]
 name = "mallow-cli"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1256,7 +1256,7 @@ dependencies = [
 
 [[package]]
 name = "mallow-core"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "criterion",
@@ -1277,7 +1277,7 @@ dependencies = [
 
 [[package]]
 name = "mallow-fuzzer"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1289,7 +1289,7 @@ dependencies = [
 
 [[package]]
 name = "mallow-luau-toolchain"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "directories",
  "reqwest",
