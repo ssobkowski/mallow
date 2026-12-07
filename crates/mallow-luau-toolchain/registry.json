@@ -1,6 +1,23 @@
 {
   "schema": 1,
   "releases": {
+    "0.749": {
+      "bytecode": 14,
+      "assets": {
+        "windows-x86_64": {
+          "url": "https://github.com/luau-lang/luau/releases/download/0.749/luau-windows.zip",
+          "sha256": "69801e99955eb93a9cb01c74d6deb6ab289f80d61fe53a46c2d09abb75a17327"
+        },
+        "linux-x86_64": {
+          "url": "https://github.com/luau-lang/luau/releases/download/0.749/luau-ubuntu.zip",
+          "sha256": "f568cabf32f3ab69ce164de023cc0a089027092395b03ac66ec7093570f11bc4"
+        },
+        "macos-aarch64": {
+          "url": "https://github.com/luau-lang/luau/releases/download/0.749/luau-macos.zip",
+          "sha256": "3049e9e32e15d88dbc2b585f1666b6963220382baa72f1a3be0a61e84e3038fc"
+        }
+      }
+    },
     "0.748": {
       "bytecode": 14,
       "assets": {
