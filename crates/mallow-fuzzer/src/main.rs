@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use mallow_core::DecompileOptions;
 use mallow_core::logging::Diagnostics;
-use mallow_fuzzer::harness::{Harness, Outcome};
+use mallow_fuzzer::harness::{Harness, Outcome, Variant};
 use mallow_fuzzer::{Config, Weights, generate_source};
 use mallow_luau_toolchain::{LuauSelector, Manager};
 
@@ -53,15 +53,28 @@ enum Cmd {
         /// `bc<N>` for the newest release emitting bytecode version N.
         #[arg(long, default_value = "bc9")]
         luau: LuauSelector,
+        /// A directory holding `luau` and `luau-compile` from a local build.
+        /// It takes the place of the managed release from `--luau`.
+        #[arg(long, value_name = "DIR")]
+        luau_dir: Option<PathBuf>,
         /// Optimization levels to compile with before decompiling.
         #[arg(long, short = 'O', value_delimiter = ',', default_value = "0,1,2")]
         opt: Vec<u8>,
         /// Timeout in seconds for each process and each decompilation.
         #[arg(long, default_value_t = 5.0)]
         timeout: f64,
-        /// Only check that generated programs run cleanly.
+        /// Only check that generated programs run cleanly, and the variants.
         #[arg(long)]
         no_decompile: bool,
+        /// Also run every program with these `luau` flags, such as
+        /// `--variant "-O2 --codegen"`, and compare with the plain
+        /// interpreter. Repeatable.
+        #[arg(long = "variant", value_name = "FLAGS", allow_hyphen_values = true)]
+        variants: Vec<String>,
+        /// Check the interpreter against native code generation with a fixed
+        /// set of variants. Implies `--no-decompile`.
+        #[arg(long)]
+        native: bool,
         /// Directory for failing cases.
         #[arg(long, default_value = "findings")]
         out: PathBuf,
@@ -161,22 +174,40 @@ fn main() -> Result<()> {
             count,
             jobs,
             luau,
+            luau_dir,
             opt,
             timeout,
             no_decompile,
+            variants,
+            native,
             out,
             generation,
         } => {
-            let installation = Manager::new()?
-                .install(&luau)
-                .with_context(|| format!("installing Luau {luau}"))?;
+            let mut variants: Vec<Variant> =
+                variants.iter().map(|spec| Variant::parse(spec)).collect();
+            if native && variants.is_empty() {
+                variants = Variant::NATIVE
+                    .iter()
+                    .map(|spec| Variant::parse(spec))
+                    .collect();
+            }
+            let (luau_path, compiler_path) = match luau_dir {
+                Some(dir) => (dir.join("luau"), dir.join("luau-compile")),
+                None => {
+                    let installation = Manager::new()?
+                        .install(&luau)
+                        .with_context(|| format!("installing Luau {luau}"))?;
+                    (installation.luau_path(), installation.compiler_path())
+                }
+            };
             let harness = Harness {
-                luau: installation.luau_path(),
-                compiler: installation.compiler_path(),
+                luau: luau_path,
+                compiler: compiler_path,
                 decompiler: std::env::current_exe()?,
                 opt_levels: opt,
                 timeout: Duration::from_secs_f64(timeout),
-                decompile: !no_decompile,
+                decompile: !no_decompile && !native,
+                variants,
             };
             let campaign = Campaign {
                 harness,

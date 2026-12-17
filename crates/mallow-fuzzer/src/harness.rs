@@ -7,6 +7,13 @@
 //!
 //! Decompilation runs in a child process. Then a stack overflow or a hang in
 //! mallow only fails one case, and the timeout can kill it.
+//!
+//! The same programs also check Luau itself. Every [`Variant`] runs the
+//! program with different `luau` flags and must print exactly what a reference
+//! run printed. A variant that only changes the optimization level checks the
+//! compiler, so its reference is the plain interpreter. A variant that runs
+//! native code checks code generation, so its reference is the interpreter at
+//! the same optimization level, which runs the same bytecode.
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -32,9 +39,66 @@ pub struct Harness {
     pub opt_levels: Vec<u8>,
     /// Limit for each process and for each decompilation.
     pub timeout: Duration,
-    /// Decompiles and compares output. With this off, only the generator is
-    /// checked.
+    /// Decompiles and compares output. With this off, only the generator and
+    /// the variants are checked.
     pub decompile: bool,
+    /// Ways of running the program with `luau` that must print the same output
+    /// as the plain interpreter.
+    pub variants: Vec<Variant>,
+}
+
+/// A way of running a program with the `luau` interpreter, written as its
+/// command line flags such as `-O2 --codegen`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Variant {
+    pub flags: Vec<String>,
+}
+
+impl Variant {
+    /// The variants that `--native` checks. They cover every optimization
+    /// level in the interpreter and with native code, and each native
+    /// compilation mode.
+    pub const NATIVE: &[&str] = &[
+        "-O0",
+        "-O2",
+        "-O0 --codegen",
+        "-O1 --codegen",
+        "-O2 --codegen",
+        "-O2 --codegen-cold",
+        "-O2 --codegen-lazy",
+        "-O2 --codegen-lazy --jit-inliner",
+        "-O2 --codegen --jit-inliner",
+    ];
+
+    /// Splits `spec` on whitespace into flags.
+    pub fn parse(spec: &str) -> Self {
+        Self {
+            flags: spec.split_whitespace().map(str::to_owned).collect(),
+        }
+    }
+
+    /// The interpreter at the optimization level of this variant, for a
+    /// variant that runs native code. A variant made only of `-O` flags runs
+    /// the interpreter itself and gets `None`.
+    pub fn interpreter(&self) -> Option<Variant> {
+        let levels: Vec<String> = self
+            .flags
+            .iter()
+            .filter(|flag| flag.starts_with("-O"))
+            .cloned()
+            .collect();
+        (levels.len() < self.flags.len()).then_some(Variant { flags: levels })
+    }
+
+    /// A name that fits in a directory name, such as `O2-codegen-lazy`.
+    pub fn name(&self) -> String {
+        let parts: Vec<&str> = self
+            .flags
+            .iter()
+            .map(|flag| flag.trim_start_matches('-'))
+            .collect();
+        parts.join("-").replace(['=', ',', '/'], "_")
+    }
 }
 
 /// The result of checking one seed.
@@ -45,6 +109,9 @@ pub enum Outcome {
     Generator(Failure),
     /// mallow got something wrong.
     Mallow(Failure),
+    /// A [`Variant`] of the `luau` interpreter disagrees with the plain
+    /// interpreter.
+    Luau(Failure),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +141,7 @@ impl Outcome {
             Outcome::Ok => "ok".into(),
             Outcome::Generator(failure) => format!("generator/{}", failure.kind),
             Outcome::Mallow(failure) => format!("mallow/{}", failure.kind),
+            Outcome::Luau(failure) => format!("luau/{}", failure.kind),
         }
     }
 
@@ -85,7 +153,9 @@ impl Outcome {
     pub fn save(&self, out: &Path, seed: u64, source: &str, reproduce: &str) -> Result<PathBuf> {
         let failure = match self {
             Outcome::Ok => return Ok(out.to_path_buf()),
-            Outcome::Generator(failure) | Outcome::Mallow(failure) => failure,
+            Outcome::Generator(failure) | Outcome::Mallow(failure) | Outcome::Luau(failure) => {
+                failure
+            }
         };
         let dir = out.join(self.label()).join(seed.to_string());
         fs::create_dir_all(&dir)?;
@@ -179,6 +249,28 @@ impl Harness {
                 Vec::new(),
             )));
         }
+        // Interpreter runs at the optimization levels of native variants. Each
+        // level runs once per program.
+        let mut references: Vec<(Variant, Run)> = Vec::new();
+        for variant in &self.variants {
+            let reference = match variant.interpreter() {
+                Some(interpreter) => {
+                    let index = match references.iter().position(|(v, _)| *v == interpreter) {
+                        Some(index) => index,
+                        None => {
+                            let run = self.run(self.command(&interpreter, &program), work)?;
+                            references.push((interpreter, run));
+                            references.len() - 1
+                        }
+                    };
+                    &references[index].1
+                }
+                None => &original,
+            };
+            if let Some(failure) = self.check_variant(&program, variant, reference, work)? {
+                return Ok(failure);
+            }
+        }
         if !self.decompile {
             return Ok(Outcome::Ok);
         }
@@ -269,6 +361,55 @@ impl Harness {
         Ok(None)
     }
 
+    /// Runs `program` with the flags of `variant` and compares the result with
+    /// the `reference` run.
+    ///
+    /// A process that dies from a signal is a `crash`. The interpreter itself
+    /// reports every Luau error with exit status 1.
+    fn check_variant(
+        &self,
+        program: &Path,
+        variant: &Variant,
+        reference: &Run,
+        work: &Path,
+    ) -> Result<Option<Outcome>> {
+        let run = self.run(self.command(variant, program), work)?;
+        let kind = if run.timed_out {
+            "timeout"
+        } else if run.status.is_none() {
+            "crash"
+        } else if run.status != reference.status {
+            "exit-status"
+        } else if run.stdout != reference.stdout {
+            "mismatch"
+        } else {
+            return Ok(None);
+        };
+        let detail = format!(
+            "flags: {}\n{}\n\n{}",
+            variant.flags.join(" "),
+            first_difference(&reference.stdout, &run.stdout),
+            run.describe()
+        );
+        let files = vec![
+            ("expected.txt".into(), reference.stdout.clone()),
+            (format!("actual-{}.txt", variant.name()), run.stdout),
+            (format!("stderr-{}.txt", variant.name()), run.stderr),
+        ];
+        Ok(Some(Outcome::Luau(Failure::new(
+            format!("{}-{kind}", variant.name()),
+            detail,
+            files,
+        ))))
+    }
+
+    /// `luau <flags> program` for the flags of `variant`.
+    fn command(&self, variant: &Variant, program: &Path) -> Command {
+        let mut command = Command::new(&self.luau);
+        command.args(&variant.flags).arg(program);
+        command
+    }
+
     /// `luau-compile --null program`, which only checks syntax.
     fn compile(&self, program: &Path) -> Command {
         let mut command = Command::new(&self.compiler);
@@ -326,6 +467,32 @@ fn first_difference(expected: &[u8], actual: &[u8]) -> String {
                     a.unwrap_or("<end of output>")
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Variant;
+
+    #[test]
+    fn native_variants_compare_with_the_interpreter_at_their_level() {
+        let native = Variant::parse("-O2 --codegen-lazy --jit-inliner");
+        assert_eq!(native.interpreter(), Some(Variant::parse("-O2")));
+        assert_eq!(native.name(), "O2-codegen-lazy-jit-inliner");
+
+        let default_level = Variant::parse("--codegen");
+        assert_eq!(default_level.interpreter(), Some(Variant::parse("")));
+
+        assert_eq!(Variant::parse("-O0").interpreter(), None);
+    }
+
+    #[test]
+    fn every_native_variant_parses() {
+        for spec in Variant::NATIVE {
+            let variant = Variant::parse(spec);
+            assert_eq!(variant.flags.join(" "), *spec);
+            assert!(!variant.name().is_empty());
         }
     }
 }

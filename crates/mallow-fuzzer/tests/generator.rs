@@ -60,6 +60,7 @@ fn programs_run_cleanly_under_luau() {
         opt_levels: Vec::new(),
         timeout: std::time::Duration::from_secs(5),
         decompile: false,
+        variants: Vec::new(),
     };
     let work = std::env::temp_dir().join(format!("mallow-fuzzer-test-{}", std::process::id()));
     std::fs::create_dir_all(&work).unwrap();
